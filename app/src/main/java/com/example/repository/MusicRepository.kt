@@ -6,6 +6,7 @@ import com.example.database.SongDao
 import com.example.domain.model.Playlist
 import com.example.domain.model.PlaylistSongMap
 import com.example.domain.model.Song
+import com.example.utils.ManualLyricsStore
 import com.example.utils.MusicScanner
 import kotlinx.coroutines.flow.Flow
 
@@ -22,6 +23,7 @@ class MusicRepository(
     // Database access helpers
     suspend fun getSongById(id: Long): Song? = songDao.getSongById(id)
     suspend fun getAllSongsDirectly(): List<Song> = songDao.getAllSongsDirectly()
+    suspend fun getSongsByIds(ids: List<Long>): List<Song> = songDao.getSongsByIds(ids)
 
     suspend fun updateSong(song: Song) = songDao.updateSong(song)
 
@@ -35,7 +37,7 @@ class MusicRepository(
     fun searchSongs(query: String): Flow<List<Song>> = songDao.searchSongs(query)
 
     // Scanning action - Highly optimized incremental synchronize
-    suspend fun scanLocalLibrary(context: Context, onProgress: (scanned: Int, total: Int) -> Unit) {
+    suspend fun scanLocalLibrary(context: Context, onProgress: (scanned: Int, total: Int) -> Unit): List<Long> {
         val syncStartTime = System.currentTimeMillis()
         android.util.Log.i("FLORA_SYNC", "Starting background smart incremental synchronization...")
 
@@ -53,73 +55,15 @@ class MusicRepository(
 
         val mediaStoreSongsMap = mediaStoreSongs.associateBy { it.id }
 
-        // 3. Compare lists to identify actions
-        val songsToInsert = mutableListOf<Song>()
-        val songsToUpdate = mutableListOf<Song>()
-        val idsToDelete = mutableListOf<Long>()
-
-        // Find missing files (Deleted from MediaStore or no longer exist)
-        for ((id, cachedSong) in existingSongsMap) {
-            val mediaStoreSong = mediaStoreSongsMap[id]
-            if (mediaStoreSong == null || !java.io.File(cachedSong.path).exists()) {
-                idsToDelete.add(id)
-            }
+        // 3. Find missing files (Deleted from MediaStore or no longer exist)
+        val idsToDelete = existingSongsMap.keys.filter { id ->
+            mediaStoreSongsMap[id] == null || !java.io.File(existingSongsMap.getValue(id).path).exists()
         }
 
-        // Find added or updated files
-        val itemsToProcess = mutableListOf<Pair<Song, Song?>>() // Pair of (rawMediaStoreSong, existingCachedSongOrNull)
-        for (rawSong in mediaStoreSongs) {
-            val cachedSong = existingSongsMap[rawSong.id]
-            if (cachedSong == null) {
-                // New file
-                itemsToProcess.add(Pair(rawSong, null))
-            } else {
-                // Check if file metadata or details changed
-                val hasChanged = cachedSong.path != rawSong.path || 
-                                 cachedSong.size != rawSong.size || 
-                                 cachedSong.dateAdded != rawSong.dateAdded || 
-                                 cachedSong.duration != rawSong.duration ||
-                                 cachedSong.dateModified != rawSong.dateModified
-
-                if (hasChanged) {
-                    itemsToProcess.add(Pair(rawSong, cachedSong))
-                }
-            }
-        }
-
-        val totalToProcess = itemsToProcess.size
-        android.util.Log.i("FLORA_SYNC", "Sync Plan: Run incremental enrichment for $totalToProcess items, delete ${idsToDelete.size} items.")
-
-        // 4. Enrich only those that need processing
-        for (index in itemsToProcess.indices) {
-            val (rawSong, cachedSong) = itemsToProcess[index]
-            try {
-                val enriched = MusicScanner.enrichMetadata(rawSong)
-                if (cachedSong == null) {
-                    songsToInsert.add(enriched)
-                } else {
-                    // Retain user custom fields or flags
-                    val updatedSong = enriched.copy(
-                        isFavorite = cachedSong.isFavorite,
-                        playCount = cachedSong.playCount,
-                        lastPlayedTime = cachedSong.lastPlayedTime,
-                        customCoverUri = cachedSong.customCoverUri
-                    )
-                    songsToUpdate.add(updatedSong)
-                }
-            } catch (e: Exception) {
-                android.util.Log.e("FLORA_SYNC", "Error enriching metadata for: ${rawSong.path}", e)
-            }
-            onProgress(index + 1, totalToProcess)
-        }
+        // 4. Enrich only added or changed files
+        val changedIds = syncSongs(context, mediaStoreSongs, existingSongsMap, onProgress)
 
         // 5. Apply the modifications to local database in batch
-        if (songsToInsert.isNotEmpty()) {
-            songDao.insertAll(songsToInsert)
-        }
-        if (songsToUpdate.isNotEmpty()) {
-            songDao.updateSongs(songsToUpdate)
-        }
         if (idsToDelete.isNotEmpty()) {
             songDao.deleteSongsById(idsToDelete)
         }
@@ -131,10 +75,93 @@ class MusicRepository(
         android.util.Log.i("FLORA_SYNC", "- Startup time: ${startupDuration}ms")
         android.util.Log.i("FLORA_SYNC", "- Cache load time: ${dbLoadTime}ms")
         android.util.Log.i("FLORA_SYNC", "- Total scanned: ${mediaStoreSongs.size} files")
-        android.util.Log.i("FLORA_SYNC", "- Added: ${songsToInsert.size} new songs")
-        android.util.Log.i("FLORA_SYNC", "- Updated: ${songsToUpdate.size} songs with changed metadata/file details")
+        android.util.Log.i("FLORA_SYNC", "- Changed: ${changedIds.size} songs")
         android.util.Log.i("FLORA_SYNC", "- Removed: ${idsToDelete.size} missing songs")
         android.util.Log.i("FLORA_SYNC", "--------------------------------")
+        return changedIds
+    }
+
+    // Lightweight sync driven by ContentObserver events: only rows that MediaStore reports
+    // as added/modified since [sinceSeconds] are compared, enriched, and written.
+    suspend fun quickSyncLocalLibrary(context: Context, sinceSeconds: Long): List<Long> {
+        val syncStartTime = System.currentTimeMillis()
+        val rawSongs = MusicScanner.queryRawSongsFromMediaStore(context, sinceSeconds)
+        if (rawSongs.isEmpty()) {
+            android.util.Log.i("FLORA_SYNC", "Quick sync: no MediaStore changes since $sinceSeconds")
+            return emptyList()
+        }
+        val existingSongsMap = songDao.getSongsByIds(rawSongs.map { it.id }).associateBy { it.id }
+        val changedIds = syncSongs(context, rawSongs, existingSongsMap) { _, _ -> }
+        android.util.Log.i(
+            "FLORA_SYNC",
+            "Quick sync: ${rawSongs.size} changed rows, ${changedIds.size} enriched in ${System.currentTimeMillis() - syncStartTime}ms"
+        )
+        return changedIds
+    }
+
+    private suspend fun syncSongs(
+        context: Context,
+        rawSongs: List<Song>,
+        existingSongsMap: Map<Long, Song>,
+        onProgress: (scanned: Int, total: Int) -> Unit
+    ): List<Long> {
+        val songsToInsert = mutableListOf<Song>()
+        val songsToUpdate = mutableListOf<Song>()
+        val changedIds = mutableListOf<Long>()
+
+        rawSongs.forEachIndexed { index, rawSong ->
+            val cachedSong = existingSongsMap[rawSong.id]
+            val hasChanged = cachedSong == null ||
+                cachedSong.path != rawSong.path ||
+                cachedSong.size != rawSong.size ||
+                cachedSong.dateAdded != rawSong.dateAdded ||
+                cachedSong.duration != rawSong.duration ||
+                cachedSong.dateModified != rawSong.dateModified
+
+            if (hasChanged) {
+                try {
+                    val enriched = MusicScanner.enrichMetadata(rawSong)
+                    if (cachedSong == null) {
+                        songsToInsert.add(enriched)
+                    } else {
+                        // Lyrics edited inside the app stay authoritative until the audio
+                        // file itself is modified after that edit.
+                        val manualSavedAt = ManualLyricsStore.savedAt(context, rawSong.id)
+                        val keepManualLyrics =
+                            manualSavedAt > 0L && rawSong.dateModified <= manualSavedAt
+                        if (manualSavedAt > 0L && !keepManualLyrics) {
+                            ManualLyricsStore.clear(context, rawSong.id)
+                        }
+                        songsToUpdate.add(
+                            enriched.copy(
+                                isFavorite = cachedSong.isFavorite,
+                                playCount = cachedSong.playCount,
+                                lastPlayedTime = cachedSong.lastPlayedTime,
+                                customCoverUri = cachedSong.customCoverUri,
+                                // The scanner never reads these fields, so keep the user's values.
+                                writer = cachedSong.writer,
+                                discNumber = cachedSong.discNumber,
+                                comment = cachedSong.comment,
+                                lyricsEmbedded = if (keepManualLyrics) cachedSong.lyricsEmbedded else enriched.lyricsEmbedded,
+                                lyricsSynced = if (keepManualLyrics) cachedSong.lyricsSynced else enriched.lyricsSynced
+                            )
+                        )
+                    }
+                    changedIds.add(rawSong.id)
+                } catch (e: Exception) {
+                    android.util.Log.e("FLORA_SYNC", "Error enriching metadata for: ${rawSong.path}", e)
+                }
+            }
+            onProgress(index + 1, rawSongs.size)
+        }
+
+        if (songsToInsert.isNotEmpty()) {
+            songDao.insertAll(songsToInsert)
+        }
+        if (songsToUpdate.isNotEmpty()) {
+            songDao.updateSongs(songsToUpdate)
+        }
+        return changedIds
     }
 
     suspend fun clearLibrary() {

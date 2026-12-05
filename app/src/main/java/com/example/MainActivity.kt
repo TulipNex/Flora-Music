@@ -62,15 +62,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        // Check permissions before running background sync on start
-        val permissionString = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            android.Manifest.permission.READ_MEDIA_AUDIO
-        } else {
-            android.Manifest.permission.READ_EXTERNAL_STORAGE
+        if (::viewModel.isInitialized) {
+            viewModel.onAppForeground()
         }
-        val hasPermission = androidx.core.content.ContextCompat.checkSelfPermission(this, permissionString) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (hasPermission && ::viewModel.isInitialized) {
-            viewModel.scanLocalMedia(silent = true)
+    }
+
+    override fun onStop() {
+        if (::viewModel.isInitialized) {
+            viewModel.onAppBackground()
         }
+        super.onStop()
     }
 }

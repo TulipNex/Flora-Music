@@ -52,6 +52,7 @@ class MusicService : MediaLibraryService() {
             .setChannelId(CHANNEL_ID)
             .setNotificationId(NOTIFICATION_ID)
             .build()
+        notificationProvider.setSmallIcon(com.example.R.drawable.ic_stat_flora)
         setMediaNotificationProvider(notificationProvider)
 
         val callback = object : MediaLibrarySession.Callback {
@@ -244,7 +245,7 @@ class MusicService : MediaLibraryService() {
         }
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(if (isPlaying) com.example.R.drawable.ic_play_arrow else com.example.R.drawable.ic_pause)
+            .setSmallIcon(com.example.R.drawable.ic_stat_flora)
             .setContentTitle(title)
             .setContentText(artist)
             .setSubText(album.ifEmpty { null })

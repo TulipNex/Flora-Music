@@ -11,6 +11,7 @@ import com.example.domain.provider.BetterLyricsProvider
 import com.example.domain.provider.LyricsProvider
 import com.example.lyrics.LyricState
 import com.example.lyrics.LyricsParser
+import com.example.utils.ManualLyricsStore
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +30,11 @@ class LyricsRepository(
 
     suspend fun getLyrics(song: Song): LyricsData? = withContext(Dispatchers.IO) {
         try {
+            // Lyrics edited inside the app always win over cached/online versions.
+            if (ManualLyricsStore.isManual(context, song.id)) {
+                return@withContext lyricsFromSong(song)
+            }
+
             // STEP 1 & 2: Check local database cache first
             val cachedEntity = try { lyricsDao.getLyricsByTrackId(song.id) } catch (e: Exception) { null }
             if (cachedEntity != null) {
@@ -58,34 +64,39 @@ class LyricsRepository(
             }
 
             // STEP 4 & 5: If offline or provider failed/returned null, fallback to embedded lyrics
-            val rawEmbedded = song.lyricsSynced ?: song.lyricsEmbedded
-            if (!rawEmbedded.isNullOrBlank()) {
-                val parsedState = LyricsParser.parse(rawEmbedded)
-                val lines = when (parsedState) {
-                    is LyricState.Synced -> parsedState.lines
-                    is LyricState.Static -> listOf(com.example.lyrics.LyricLine(0, parsedState.text))
-                    else -> emptyList()
-                }
-                
-                if (lines.isNotEmpty()) {
-                    // Do not save embedded lyrics to database, just return as LyricsData
-                    return@withContext LyricsData(
-                        version = "1.0",
-                        provider = "embedded",
-                        downloadedAt = System.currentTimeMillis(),
-                        synced = parsedState is LyricState.Synced,
-                        sourceType = "embedded",
-                        language = null,
-                        lyrics = lines
-                    )
-                }
-            }
+            return@withContext lyricsFromSong(song)
         } catch (e: Exception) {
             android.util.Log.e("LyricsRepository", "Error getting lyrics for ${song.title}", e)
         }
 
         // Target: "Lirik tidak tersedia" will be handled by UI if this returns null
         return@withContext null
+    }
+
+    private fun lyricsFromSong(song: Song): LyricsData? {
+        val rawEmbedded = song.lyricsSynced ?: song.lyricsEmbedded
+        if (!rawEmbedded.isNullOrBlank()) {
+            val parsedState = LyricsParser.parse(rawEmbedded)
+            val lines = when (parsedState) {
+                is LyricState.Synced -> parsedState.lines
+                is LyricState.Static -> listOf(com.example.lyrics.LyricLine(0, parsedState.text))
+                else -> emptyList()
+            }
+
+            if (lines.isNotEmpty()) {
+                // Do not save embedded lyrics to database, just return as LyricsData
+                return LyricsData(
+                    version = "1.0",
+                    provider = "embedded",
+                    downloadedAt = System.currentTimeMillis(),
+                    synced = parsedState is LyricState.Synced,
+                    sourceType = "embedded",
+                    language = null,
+                    lyrics = lines
+                )
+            }
+        }
+        return null
     }
 
     private fun isInternetAvailable(context: Context): Boolean {

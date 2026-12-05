@@ -4,6 +4,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
 import com.example.domain.model.Song
@@ -88,13 +89,30 @@ object MusicScanner {
     }
 
     // Query raw metadata from MediaStore (extremely fast, no enrichMetadata)
-    suspend fun queryRawSongsFromMediaStore(context: Context): List<Song> = withContext(Dispatchers.IO) {
+    // When [sinceSeconds] is set, only rows added or modified since that time are returned
+    // and the bundled demo tracks are skipped.
+    suspend fun queryRawSongsFromMediaStore(context: Context, sinceSeconds: Long? = null): List<Song> = withContext(Dispatchers.IO) {
         val tempSongs = mutableListOf<Song>()
-        tempSongs.addAll(copyAssetsAndGetSongs(context))
+        if (sinceSeconds == null) {
+            tempSongs.addAll(copyAssetsAndGetSongs(context))
+        }
         val contentResolver = context.contentResolver
         val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
 
-        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        val selection = buildString {
+            append("${MediaStore.Audio.Media.IS_MUSIC} != 0")
+            if (sinceSeconds != null) {
+                append(" AND (${MediaStore.Audio.Media.DATE_ADDED} >= ? OR ${MediaStore.Audio.Media.DATE_MODIFIED} >= ?)")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    append(" AND ${MediaStore.Audio.Media.IS_PENDING} = 0")
+                }
+            }
+        }
+        val selectionArgs = if (sinceSeconds != null) {
+            arrayOf(sinceSeconds.toString(), sinceSeconds.toString())
+        } else {
+            null
+        }
         val projection = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.TITLE,
@@ -112,7 +130,7 @@ object MusicScanner {
                 uri,
                 projection,
                 selection,
-                null,
+                selectionArgs,
                 "${MediaStore.Audio.Media.TITLE} ASC"
             )?.use { c ->
                 val idCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
@@ -245,7 +263,12 @@ object MusicScanner {
             if (parentDir != null) {
                 val songBaseName = file.nameWithoutExtension
                 val lrcFile = File(parentDir, "$songBaseName.lrc")
-                if (lrcFile.exists() && lrcFile.isFile) {
+                // A sidecar only overrides embedded lyrics when it is at least as new as the
+                // audio file, otherwise an old .lrc would undo a newer edit in the tags.
+                // If the audio has no embedded lyrics at all, the sidecar is the only source.
+                val sidecarOverrides =
+                    lrcFile.lastModified() >= file.lastModified() || embeddedLyrics.isNullOrBlank()
+                if (lrcFile.exists() && lrcFile.isFile && sidecarOverrides) {
                     val lrcText = lrcFile.readText(Charsets.UTF_8)
                     syncedLyrics = lrcText
                 }

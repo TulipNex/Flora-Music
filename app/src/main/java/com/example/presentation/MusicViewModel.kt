@@ -1,19 +1,35 @@
 package com.example.presentation
 
 import android.app.Application
+import android.content.Context
+import android.content.pm.PackageManager
+import android.database.ContentObserver
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.FloraApplication
+import com.example.database.MusicDatabase
 import com.example.domain.model.Playlist
 import com.example.domain.model.Song
+import com.example.lyrics.LyricState
+import com.example.lyrics.LyricsParser
 import com.example.player.MusicPlayerController
 import com.example.repository.MusicRepository
 import com.example.utils.ArtworkCacheManager
+import com.example.utils.ManualLyricsStore
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 
@@ -42,6 +58,14 @@ class MusicViewModel(
 
     private val _scanTotal = MutableStateFlow(0)
     val scanTotal: StateFlow<Int> = _scanTotal.asStateFlow()
+
+    // Serializes library scans and metadata saves so a scan can never overwrite a
+    // lyrics edit (or vice versa).
+    private val libraryLock = Mutex()
+    private var didInitialScan = false
+    private var mediaObserver: ContentObserver? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val quickScanRunnable = Runnable { requestQuickScan() }
 
     // Library lists
     private val _blacklistedFolders = MutableStateFlow<Set<String>>(emptySet())
@@ -686,29 +710,118 @@ class MusicViewModel(
         }
     }
 
+    // Lifecycle entry points (called from MainActivity.onStart/onStop)
+    fun onAppForeground() {
+        if (!hasAudioPermission()) return
+        registerMediaObserver()
+        if (!didInitialScan) {
+            didInitialScan = true
+            scanLocalMedia(silent = true)
+        } else {
+            requestQuickScan()
+        }
+    }
+
+    fun onAppBackground() {
+        mainHandler.removeCallbacks(quickScanRunnable)
+        mediaObserver?.let { observer ->
+            try {
+                getApplication<Application>().contentResolver.unregisterContentObserver(observer)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+        mediaObserver = null
+    }
+
+    private fun hasAudioPermission(): Boolean {
+        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            android.Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            android.Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return ContextCompat.checkSelfPermission(getApplication(), permission) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun registerMediaObserver() {
+        if (mediaObserver != null) return
+        val observer = object : ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                super.onChange(selfChange, uri)
+                // Collapse bursts (a download writes several rows) into one scan.
+                mainHandler.removeCallbacks(quickScanRunnable)
+                mainHandler.postDelayed(quickScanRunnable, MEDIA_CHANGE_DEBOUNCE_MS)
+            }
+        }
+        getApplication<Application>().contentResolver.registerContentObserver(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            true,
+            observer
+        )
+        mediaObserver = observer
+    }
+
     // Scanning triggers
     fun scanLocalMedia(silent: Boolean = false) {
+        val app = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
-            if (!silent) {
-                _isScanning.value = true
-            }
-            _scanProgress.value = 0
-            _scanTotal.value = 0
-            repository.scanLocalLibrary(getApplication()) { current, total ->
-                _scanProgress.value = current
-                _scanTotal.value = total
-            }
-            // Trigger pre-extraction of album artwork thumbnails
-            com.example.service.ArtworkPreExtractorService.start(getApplication())
-            if (!silent) {
-                _isScanning.value = false
+            libraryLock.withLock {
+                if (!silent) _isScanning.value = true
+                try {
+                    _scanProgress.value = 0
+                    _scanTotal.value = 0
+                    val changedIds = repository.scanLocalLibrary(app) { current, total ->
+                        _scanProgress.value = current
+                        _scanTotal.value = total
+                    }
+                    prefs().edit().putLong(KEY_MEDIA_WATERMARK, nowSeconds()).apply()
+                    refreshPlayerFromDb(changedIds)
+                    // Trigger pre-extraction of album artwork thumbnails
+                    com.example.service.ArtworkPreExtractorService.start(app)
+                } finally {
+                    if (!silent) _isScanning.value = false
+                }
             }
         }
     }
 
+    // Only looks at rows MediaStore reports as added/modified since the last sync.
+    private fun requestQuickScan() {
+        val app = getApplication<Application>()
+        if (!hasAudioPermission()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            libraryLock.withLock {
+                val watermark = prefs().getLong(KEY_MEDIA_WATERMARK, 0L)
+                val changedIds = if (watermark <= 0L) {
+                    repository.scanLocalLibrary(app) { _, _ -> }
+                } else {
+                    repository.quickSyncLocalLibrary(app, watermark - WATERMARK_OVERLAP_SECONDS)
+                }
+                prefs().edit().putLong(KEY_MEDIA_WATERMARK, nowSeconds()).apply()
+                refreshPlayerFromDb(changedIds)
+            }
+        }
+    }
+
+    private suspend fun refreshPlayerFromDb(changedIds: List<Long>) {
+        val ids = linkedSetOf<Long>()
+        playerController.currentSong.value?.id?.let { ids.add(it) }
+        ids.addAll(changedIds)
+        if (ids.isEmpty()) return
+        val freshSongs = repository.getSongsByIds(ids.toList())
+        if (freshSongs.isNotEmpty()) playerController.refreshSongs(freshSongs)
+    }
+
+    private fun prefs() = getApplication<Application>()
+        .getSharedPreferences("flora_prefs", Context.MODE_PRIVATE)
+
+    private fun nowSeconds() = System.currentTimeMillis() / 1000
+
     fun clearLibrary() {
         viewModelScope.launch {
             repository.clearLibrary()
+            ManualLyricsStore.clearAll(getApplication())
         }
     }
 
@@ -718,6 +831,7 @@ class MusicViewModel(
                 playerController.next()
             }
             repository.deleteSong(song, getApplication())
+            ManualLyricsStore.clear(getApplication(), song.id)
         }
     }
 
@@ -783,13 +897,24 @@ class MusicViewModel(
         newComment: String,
         newCustomCoverUri: String?
     ) {
-        viewModelScope.launch {
-            repository.getSongById(songId)?.let { currentSong ->
-                val updated = currentSong.copy(
+        val app = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            libraryLock.withLock {
+                val currentSong = repository.getSongById(songId) ?: return@withLock
+
+                val lyricsText = newLyrics.takeIf { it.isNotBlank() }
+                val syncedLyrics = if (LyricsParser.parse(lyricsText) is LyricState.Synced) lyricsText else null
+                // Only treat the song as manually edited when the lyrics themselves changed,
+                // so editing a cover/title never blocks the online lyrics path.
+                val lyricsEdited =
+                    lyricsText != currentSong.lyricsEmbedded || syncedLyrics != currentSong.lyricsSynced
+
+                val pending = currentSong.copy(
                     title = newTitle,
                     artist = newArtist,
                     album = newAlbum,
-                    lyricsEmbedded = newLyrics.takeIf { it.isNotBlank() },
+                    lyricsEmbedded = if (lyricsEdited) lyricsText else currentSong.lyricsEmbedded,
+                    lyricsSynced = if (lyricsEdited) syncedLyrics else currentSong.lyricsSynced,
                     composer = newComposer,
                     genre = newGenre,
                     writer = newWriter,
@@ -797,33 +922,34 @@ class MusicViewModel(
                     discNumber = newDiscNumber,
                     year = newYear,
                     comment = newComment,
-                    customCoverUri = newCustomCoverUri,
-                    dateModified = System.currentTimeMillis() / 1000 // Standard Unix timestamp
+                    customCoverUri = newCustomCoverUri
                 )
 
-                // Try to write to the physical file using Jaudiotagger
+                // Write to the physical file first so the database never holds lyrics that
+                // the file does not contain (a later scan would revert the edit).
+                var fileUpdated = false
                 try {
-                    val f = File(updated.path)
+                    val f = File(pending.path)
                     if (f.exists()) {
                         val audioFile = AudioFileIO.read(f)
                         val tag = audioFile.tagOrCreateAndSetDefault
                         
-                        tag.setField(FieldKey.TITLE, updated.title)
-                        tag.setField(FieldKey.ARTIST, updated.artist)
-                        tag.setField(FieldKey.ALBUM, updated.album)
-                        tag.setField(FieldKey.LYRICS, updated.lyricsEmbedded ?: "")
-                        tag.setField(FieldKey.COMPOSER, updated.composer)
-                        tag.setField(FieldKey.GENRE, updated.genre)
+                        tag.setField(FieldKey.TITLE, pending.title)
+                        tag.setField(FieldKey.ARTIST, pending.artist)
+                        tag.setField(FieldKey.ALBUM, pending.album)
+                        tag.setField(FieldKey.LYRICS, pending.lyricsEmbedded ?: "")
+                        tag.setField(FieldKey.COMPOSER, pending.composer)
+                        tag.setField(FieldKey.GENRE, pending.genre)
                         
-                        if (updated.trackNumber > 0) tag.setField(FieldKey.TRACK, updated.trackNumber.toString()) else tag.deleteField(FieldKey.TRACK)
-                        if (updated.discNumber.isNotBlank()) tag.setField(FieldKey.DISC_NO, updated.discNumber) else tag.deleteField(FieldKey.DISC_NO)
-                        if (updated.year > 0) tag.setField(FieldKey.YEAR, updated.year.toString()) else tag.deleteField(FieldKey.YEAR)
-                        if (updated.comment.isNotBlank()) tag.setField(FieldKey.COMMENT, updated.comment) else tag.deleteField(FieldKey.COMMENT)
+                        if (pending.trackNumber > 0) tag.setField(FieldKey.TRACK, pending.trackNumber.toString()) else tag.deleteField(FieldKey.TRACK)
+                        if (pending.discNumber.isNotBlank()) tag.setField(FieldKey.DISC_NO, pending.discNumber) else tag.deleteField(FieldKey.DISC_NO)
+                        if (pending.year > 0) tag.setField(FieldKey.YEAR, pending.year.toString()) else tag.deleteField(FieldKey.YEAR)
+                        if (pending.comment.isNotBlank()) tag.setField(FieldKey.COMMENT, pending.comment) else tag.deleteField(FieldKey.COMMENT)
                         
-                        if (updated.customCoverUri != null) {
+                        if (pending.customCoverUri != null) {
                             try {
-                                val uri = android.net.Uri.parse(updated.customCoverUri)
-                                getApplication<Application>().contentResolver.openInputStream(uri)?.use { inputStream ->
+                                val uri = Uri.parse(pending.customCoverUri)
+                                app.contentResolver.openInputStream(uri)?.use { inputStream ->
                                     val bytes = inputStream.readBytes()
                                     val artwork = ArtworkFactory.getNew()
                                     artwork.binaryData = bytes
@@ -837,21 +963,37 @@ class MusicViewModel(
                         }
                         
                         audioFile.commit()
+                        fileUpdated = true
                         // Force refresh artwork cache
-                        ArtworkCacheManager.cacheArtwork(getApplication(), updated.path, force = true)
+                        ArtworkCacheManager.cacheArtwork(app, pending.path, force = true)
+                        // Let MediaStore pick up the new DATE_MODIFIED.
+                        MediaScannerConnection.scanFile(app, arrayOf(pending.path), null, null)
                         withContext(Dispatchers.Main) {
-                            android.widget.Toast.makeText(getApplication(), "Metadata file berhasil diperbarui", android.widget.Toast.LENGTH_SHORT).show()
+                            android.widget.Toast.makeText(app, "Metadata file berhasil diperbarui", android.widget.Toast.LENGTH_SHORT).show()
                         }
                     }
                 } catch (e: Exception) {
                     e.printStackTrace()
                     withContext(Dispatchers.Main) {
-                        android.widget.Toast.makeText(getApplication(), "Gagal mengubah file fisik: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                        android.widget.Toast.makeText(app, "Gagal mengubah file fisik: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
                     }
                 }
 
+                val updated = pending.copy(
+                    dateModified = if (fileUpdated) File(pending.path).lastModified() / 1000 else currentSong.dateModified
+                )
+
                 repository.updateSong(updated)
-                playerController.updateCurrentSongReference(updated)
+                if (lyricsEdited) {
+                    // Drop cached online lyrics so they cannot resurface for this track.
+                    try {
+                        MusicDatabase.getDatabase(app).lyricsDao().deleteLyrics(songId)
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+                    ManualLyricsStore.mark(app, songId, maxOf(nowSeconds(), updated.dateModified))
+                }
+                playerController.refreshSongs(listOf(updated))
             }
         }
     }
@@ -866,8 +1008,25 @@ class MusicViewModel(
         }
     }
 
+    override fun onCleared() {
+        super.onCleared()
+        mainHandler.removeCallbacks(quickScanRunnable)
+        mediaObserver?.let { observer ->
+            try {
+                getApplication<Application>().contentResolver.unregisterContentObserver(observer)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+        mediaObserver = null
+    }
+
     // ViewModel Factory helper
     companion object {
+        private const val KEY_MEDIA_WATERMARK = "last_media_watermark"
+        private const val WATERMARK_OVERLAP_SECONDS = 300L
+        private const val MEDIA_CHANGE_DEBOUNCE_MS = 1000L
+
         val Factory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {

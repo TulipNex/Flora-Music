@@ -17,6 +17,9 @@ interface SongDao {
     @Query("SELECT * FROM songs")
     suspend fun getAllSongsDirectly(): List<Song>
 
+    @Query("SELECT * FROM songs WHERE id IN (:ids)")
+    suspend fun getSongsByIds(ids: List<Long>): List<Song>
+
     @Query("SELECT * FROM songs WHERE isFavorite = 1 ORDER BY title ASC")
     fun getFavoriteSongs(): Flow<List<Song>>
 

@@ -178,20 +178,13 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
         val storageGranted = results[permissionString] == true
         hasPermission = storageGranted
         if (storageGranted) {
-            viewModel.scanLocalMedia(silent = true)
+            viewModel.onAppForeground()
         } else {
             val currentTime = System.currentTimeMillis()
             if (currentTime - lastToastTime > 5000L) {
                 Toast.makeText(context, "Izin penyimpanan ditolak. Flora tidak dapat mencari musik.", Toast.LENGTH_LONG).show()
                 lastToastTime = currentTime
             }
-        }
-    }
-
-    // Auto-scan on permission granted when app first starts
-    LaunchedEffect(hasPermission) {
-        if (hasPermission) {
-            viewModel.scanLocalMedia(silent = true)
         }
     }
 

@@ -1927,7 +1927,7 @@ fun SongMetadataEditScreen(
     var title by remember { mutableStateOf(song.title) }
     var artist by remember { mutableStateOf(song.artist) }
     var album by remember { mutableStateOf(song.album) }
-    var lyrics by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(song.lyricsEmbedded ?: "")) }
+    var lyrics by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(song.lyricsSynced ?: song.lyricsEmbedded ?: "")) }
     val playbackPosition by viewModel.playerController.playbackPosition.collectAsState()
     var composer by remember { mutableStateOf(song.composer) }
     var genre by remember { mutableStateOf(song.genre) }

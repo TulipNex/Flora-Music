@@ -17,6 +17,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 class MusicPlayerController(
     private val context: Context,
@@ -302,8 +303,18 @@ class MusicPlayerController(
     }
 
     fun updateCurrentSongReference(updatedSong: Song) {
-        if (_currentSong.value?.id == updatedSong.id) {
-            _currentSong.value = updatedSong
+        refreshSongs(listOf(updatedSong))
+    }
+
+    // Keeps the current song and every queue snapshot in sync with fresh DB data,
+    // so next/previous/repeat never restore an outdated copy.
+    fun refreshSongs(updatedSongs: List<Song>) {
+        if (updatedSongs.isEmpty()) return
+        val updates = updatedSongs.associateBy { it.id }
+        _currentSong.update { current -> current?.let { updates[it.id] ?: it } }
+        _queue.update { queue ->
+            if (queue.none { updates.containsKey(it.id) }) queue
+            else queue.map { updates[it.id] ?: it }
         }
     }
 
