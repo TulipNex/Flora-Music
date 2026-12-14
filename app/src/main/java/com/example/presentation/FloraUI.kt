@@ -29,7 +29,12 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -2559,7 +2564,6 @@ fun PlaylistsTab(
 }
 
 // 7. SEARCH TAB
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchTabScreen(
     viewModel: MusicViewModel,
@@ -2569,11 +2573,33 @@ fun SearchTabScreen(
 ) {
     val query by viewModel.searchQuery.collectAsState()
     val searchResults by viewModel.searchResults.collectAsState()
+    val allSongs by viewModel.allSongs.collectAsState()
 
-    Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(16.dp)) {
+    var songSortOrder by remember { mutableStateOf("Judul") }
+    var songSortAscending by remember { mutableStateOf(true) }
+    var showSortMenu by remember { mutableStateOf(false) }
+
+    // Query kosong menampilkan semua lagu; query terisi menampilkan hasil filter realtime.
+    val baseSongs = if (query.isBlank()) allSongs else searchResults
+    val displayedSongs = remember(baseSongs, songSortOrder, songSortAscending) {
+        val sorted = when (songSortOrder) {
+            "Judul" -> baseSongs.sortedBy { it.title.lowercase() }
+            "Tahun Rilis" -> baseSongs.sortedBy { it.year }
+            "Durasi" -> baseSongs.sortedBy { it.duration }
+            "Tanggal Ditambahkan" -> baseSongs.sortedBy { it.dateAdded }
+            else -> baseSongs
+        }
+        if (songSortAscending) sorted else sorted.reversed()
+    }
+
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+
+    Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+        // Bar atas: back + field pencarian inline tanpa kotak
         Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onBackClick) {
                 Icon(
@@ -2582,49 +2608,134 @@ fun SearchTabScreen(
                     tint = Color.White
                 )
             }
-            Text(
-                text = "Pencarian Realtime",
-                fontSize = 22.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = Color.White
+            BasicTextField(
+                value = query,
+                onValueChange = { viewModel.setSearchQuery(it) },
+                textStyle = TextStyle(color = Color.White, fontSize = 24.sp),
+                cursorBrush = SolidColor(EmeraldGreen),
+                singleLine = true,
+                modifier = Modifier.weight(1f).focusRequester(focusRequester).testTag("music_search_field"),
+                decorationBox = { innerTextField ->
+                    if (query.isEmpty()) {
+                        Text("Cari", color = TextSecondary, fontSize = 24.sp)
+                    }
+                    innerTextField()
+                }
             )
+            if (query.isNotEmpty()) {
+                IconButton(onClick = { viewModel.setSearchQuery("") }) {
+                    Icon(Icons.Default.Clear, contentDescription = "Clear", tint = Color.White)
+                }
+            }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        // Baris ringkasan: jumlah lagu + putar semua / acak / urutkan
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "${displayedSongs.size} Lagu",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = {
+                        displayedSongs.firstOrNull()?.let { onSongClick(it, displayedSongs) }
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = "Putar semua",
+                        tint = Color.White
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        displayedSongs.randomOrNull()?.let { song ->
+                            viewModel.playerController.setShuffle(true)
+                            onSongClick(song, displayedSongs)
+                        }
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Shuffle,
+                        contentDescription = "Putar acak",
+                        tint = Color.White
+                    )
+                }
+                Box {
+                    IconButton(onClick = { showSortMenu = true }) {
+                        Icon(
+                            imageVector = Icons.Default.Sort,
+                            contentDescription = "Urutkan",
+                            tint = Color.White
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = showSortMenu,
+                        onDismissRequest = { showSortMenu = false },
+                        modifier = Modifier.background(CardSlate)
+                    ) {
+                        Text(
+                            text = "Berdasarkan",
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                        )
+                        val options = listOf("Judul", "Tahun Rilis", "Durasi", "Tanggal Ditambahkan")
+                        options.forEach { opt ->
+                            val isSelected = songSortOrder == opt
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = opt,
+                                        color = if (isSelected) EmeraldGreen else Color.White,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    songSortOrder = opt
+                                    showSortMenu = false
+                                }
+                            )
+                        }
 
-        OutlinedTextField(
-            value = query,
-            onValueChange = { viewModel.setSearchQuery(it) },
-            placeholder = { Text("Cari judul, artis, album, atau genre...", color = TextSecondary) },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = EmeraldGreen) },
-            trailingIcon = {
-                if (query.isNotEmpty()) {
-                    IconButton(onClick = { viewModel.setSearchQuery("") }) {
-                        Icon(Icons.Default.Clear, contentDescription = "Clear", tint = Color.White)
+                        HorizontalDivider(color = Color.DarkGray, modifier = Modifier.padding(vertical = 4.dp))
+
+                        Text(
+                            text = "Urutan",
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                        )
+                        val orderOptions = listOf("Naik", "Turun")
+                        orderOptions.forEach { opt ->
+                            val isAscending = opt == "Naik"
+                            val isSelected = songSortAscending == isAscending
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = opt,
+                                        color = if (isSelected) EmeraldGreen else Color.White,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    songSortAscending = isAscending
+                                    showSortMenu = false
+                                }
+                            )
+                        }
                     }
                 }
-            },
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = EmeraldGreen,
-                unfocusedBorderColor = DividerSlate,
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White
-            ),
-            modifier = Modifier.fillMaxWidth().testTag("music_search_field"),
-            singleLine = true
-        )
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        if (query.isBlank()) {
-            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text(
-                    "Masukkan kata kunci pencarian di atas untuk mencocokkan lagu Anda secara instan.",
-                    color = TextSecondary,
-                    textAlign = TextAlign.Center
-                )
             }
-        } else if (searchResults.isEmpty()) {
+        }
+
+        if (query.isNotBlank() && displayedSongs.isEmpty()) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Text(
                     "Tidak ada trek lagu yang cocok dengan pencarian \"$query\".",
@@ -2637,11 +2748,11 @@ fun SearchTabScreen(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(bottom = 60.dp)
             ) {
-                items(searchResults) { song ->
+                items(displayedSongs) { song ->
                     SongListRowItem(
                         song = song,
                         isCurrent = viewModel.playerController.currentSong.value?.id == song.id,
-                        onRowClick = { onSongClick(song, searchResults) },
+                        onRowClick = { onSongClick(song, displayedSongs) },
                         onOptionClick = { onAddToPlaylist(song) },
                         onFavToggle = { viewModel.toggleFavorite(song) }
                     )
