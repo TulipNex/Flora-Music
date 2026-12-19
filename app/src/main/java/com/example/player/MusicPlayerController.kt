@@ -136,12 +136,14 @@ class MusicPlayerController(
                     onlineRecoveryTried = true
                     chunkingEnabled = false
                     val resumeAt = exoPlayer.currentPosition
+                    onlineRecoveryResumeAtMs = resumeAt
                     val index = _currentIndex.value
                     scope.launch {
                         playOnlineAt(index, resumeAt, isRecovery = true)
                     }
                     return
                 }
+                _isBuffering.value = false
                 val causes = generateSequence(error as Throwable) { it.cause }
                     .map { "${it.javaClass.simpleName}: ${it.message}" }
                     .joinToString(" <- ")
@@ -207,6 +209,14 @@ class MusicPlayerController(
             while (isActive) {
                 if (_isPlaying.value) {
                     _playbackPosition.value = exoPlayer.currentPosition
+                    // Recovery worked and playback moved well past the
+                    // failure point: allow one more recovery if the
+                    // stream expires again later in this song.
+                    if (onlineMode && onlineRecoveryTried &&
+                        exoPlayer.currentPosition > onlineRecoveryResumeAtMs + 10_000L
+                    ) {
+                        onlineRecoveryTried = false
+                    }
                 }
                 delay(200)
             }
@@ -224,6 +234,7 @@ class MusicPlayerController(
     private var onlineMode = false
     private var onlineResolveJob: Job? = null
     private var onlineRecoveryTried = false
+    private var onlineRecoveryResumeAtMs = 0L
     @Volatile
     private var chunkingEnabled = true
 
@@ -252,7 +263,11 @@ class MusicPlayerController(
         _isBuffering.value = true
         // A recovery retry must keep chunking off and the tried-flag set
         // even when playback failed at 0:00 (resumeAtMs == 0).
-        if (!isRecovery) { onlineRecoveryTried = false; chunkingEnabled = true }
+        if (!isRecovery) {
+            onlineRecoveryTried = false
+            onlineRecoveryResumeAtMs = 0L
+            chunkingEnabled = true
+        }
         _playbackPosition.value = resumeAtMs
         _duration.value = song.duration
         onlineResolveJob?.cancel()
@@ -292,6 +307,11 @@ class MusicPlayerController(
                 if (e is CancellationException) throw e
                 Log.e(tag, "Online stream failed for ${song.title}", e)
                 _isPlaying.value = false
+                _isBuffering.value = false
+                // Drop the previous song's item: otherwise its audio
+                // keeps playing under this song's title, and pressing
+                // play would resume it instead of retrying this song.
+                exoPlayer.clearMediaItems()
                 _playbackError.value = "Gagal memutar lagu online: ${e.message}"
             }
         }

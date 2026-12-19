@@ -4,7 +4,9 @@ import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
+import java.io.EOFException
 
 /**
  * Reads a stream in bounded range requests instead of one open-ended
@@ -27,6 +29,7 @@ class ChunkedDataSource(
     private var chunkRemaining = 0L
     private var upstreamOpen = false
     private var streamEnded = false
+    private var lastCutoffPosition = -1L
 
     override fun addTransferListener(transferListener: TransferListener) {
         upstream.addTransferListener(transferListener)
@@ -37,7 +40,11 @@ class ChunkedDataSource(
         request = dataSpec
         bytesRead = 0L
         streamEnded = false
-        openNextChunk()
+        lastCutoffPosition = -1L
+        if (dataSpec.length == 0L) return 0L
+        // An empty first chunk is a failed stream, not a finished
+        // song: surface it so playback recovery can retry.
+        if (!openNextChunk()) throw EOFException("Stream kosong")
         return dataSpec.length
     }
 
@@ -61,6 +68,13 @@ class ChunkedDataSource(
             // Server ended this chunk early (cutoff) or the file is
             // really over. Try the next chunk from where we stopped;
             // only a chunk that yields nothing means end of stream.
+            // A second cutoff at the exact same byte means the server
+            // keeps accepting the range but sending nothing: fail
+            // instead of recursing forever, so recovery can retry.
+            if (bytesRead == lastCutoffPosition) {
+                throw EOFException("Stream terputus di byte $bytesRead")
+            }
+            lastCutoffPosition = bytesRead
             closeUpstream()
             chunkRemaining = 0L
             if (!openNextChunk()) {
@@ -71,6 +85,7 @@ class ChunkedDataSource(
         }
         bytesRead += count
         chunkRemaining -= count
+        lastCutoffPosition = -1L
         return count
     }
 
@@ -83,6 +98,7 @@ class ChunkedDataSource(
         bytesRead = 0L
         chunkRemaining = 0L
         streamEnded = false
+        lastCutoffPosition = -1L
         closeUpstream()
     }
 
@@ -100,10 +116,14 @@ class ChunkedDataSource(
         val resolved = try {
             upstream.open(chunkSpec)
         } catch (e: Exception) {
-            // A range past the end of the file (416) or a refused
-            // continuation after some bytes means the stream is over;
-            // at the very start it is a real error.
-            if (bytesRead > 0) return false
+            // Only 416 (range past the end of the file) after some
+            // bytes means the stream is really over. Anything else
+            // (403 expired URL, connection reset, ...) must surface
+            // as an error so playback recovery re-resolves the URL
+            // instead of silently skipping to the next song.
+            if (bytesRead > 0 && e is HttpDataSource.InvalidResponseCodeException &&
+                e.responseCode == 416
+            ) return false
             throw e
         }
         upstreamOpen = true
