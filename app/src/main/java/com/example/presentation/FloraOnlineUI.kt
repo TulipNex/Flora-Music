@@ -11,7 +11,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Radio
@@ -93,17 +92,6 @@ fun OnlineHomeScreen(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
             placeholder = { Text("Cari lagu, artis, atau album", color = TextSecondary) },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TextSecondary) },
-            trailingIcon = {
-                if (query.isNotEmpty() || searched) {
-                    IconButton(onClick = {
-                        query = ""
-                        searched = false
-                        viewModel.searchOnline("")
-                    }) {
-                        Icon(Icons.Default.Close, contentDescription = "Bersihkan", tint = TextSecondary)
-                    }
-                }
-            },
             singleLine = true,
             shape = RoundedCornerShape(28.dp),
             colors = OutlinedTextFieldDefaults.colors(
@@ -121,7 +109,7 @@ fun OnlineHomeScreen(
         )
 
         when {
-            searching || (loading && !searched) ->
+            searching || (loading && shelves.isEmpty() && !searched) ->
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = EmeraldGreen)
                 }
@@ -155,11 +143,11 @@ fun OnlineHomeScreen(
                         modifier = Modifier.padding(start = 16.dp, top = 8.dp, bottom = 4.dp)
                     )
                 }
-                items(results, key = { it.path }) { song ->
+                items(results, key = { it.id }) { song ->
                     OnlineSongRow(
                         viewModel = viewModel,
                         song = song,
-                        isCurrent = currentSong?.path == song.path,
+                        isCurrent = currentSong?.id == song.id,
                         onClick = { viewModel.playOnlineSong(song, results) }
                     )
                 }
@@ -204,7 +192,7 @@ private fun openCard(viewModel: MusicViewModel, card: OnlineCard) {
         card.playlistId != null -> viewModel.openOnlineCollection("VL${card.playlistId}")
         card.videoId != null -> viewModel.playOnlineRadio(
             Song(
-                id = com.example.online.YouTubeMusicClient.stableId(card.videoId),
+                id = -card.videoId.hashCode().toLong().let { if (it == 0L) -1L else it },
                 title = card.title,
                 artist = card.subtitle.substringBefore("•").trim().ifBlank { "Unknown" },
                 album = "",
@@ -303,11 +291,11 @@ private fun OnlineCollectionScreen(viewModel: MusicViewModel, onBack: () -> Unit
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 82.dp)
         ) {
-            items(col.songs, key = { it.path }) { song ->
+            items(col.songs, key = { it.id }) { song ->
                 OnlineSongRow(
                     viewModel = viewModel,
                     song = song,
-                    isCurrent = currentSong?.path == song.path,
+                    isCurrent = currentSong?.id == song.id,
                     onClick = { viewModel.playOnlineSong(song, col.songs) }
                 )
             }

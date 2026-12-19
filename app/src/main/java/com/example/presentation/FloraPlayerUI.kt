@@ -105,25 +105,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.ui.graphics.toArgb
 import kotlinx.coroutines.isActive
 @OptIn(ExperimentalMaterial3Api::class)
-
-/** Artwork bytes for local files and online (http cover URL) songs alike. */
-private fun loadArtworkBytes(context: android.content.Context, song: Song): ByteArray? {
-    val cover = song.customCoverUri
-    if (!cover.isNullOrEmpty()) {
-        try {
-            return if (cover.startsWith("http")) {
-                java.net.URL(cover).openStream().use { it.readBytes() }
-            } else {
-                context.contentResolver.openInputStream(android.net.Uri.parse(cover))?.use { it.readBytes() }
-            }
-        } catch (e: Exception) {
-            // fall through to embedded artwork
-        }
-    }
-    if (song.path.startsWith("ytm://")) return null
-    return com.example.utils.MusicScanner.getArtworkBytes(song.path)
-}
-
 @Composable
 fun FullPlayerScreen(
     viewModel: MusicViewModel,
@@ -132,7 +113,6 @@ fun FullPlayerScreen(
 ) {
     val currentSong by viewModel.playerController.currentSong.collectAsState()
     val isPlaying by viewModel.playerController.isPlaying.collectAsState()
-    val isBuffering by viewModel.playerController.isBuffering.collectAsState()
     val playbackPosition by viewModel.playerController.playbackPosition.collectAsState()
     val duration by viewModel.playerController.duration.collectAsState()
     
@@ -153,7 +133,7 @@ fun FullPlayerScreen(
     }
 
     if (currentSong == null) {
-        LaunchedEffect(Unit) { onDismiss() }
+        onDismiss()
         return
     }
 
@@ -163,7 +143,15 @@ fun FullPlayerScreen(
     var songArtBytes by remember(song.path, song.customCoverUri, song.dateModified) { mutableStateOf<ByteArray?>(null) }
     LaunchedEffect(song.path, song.customCoverUri, song.dateModified) {
         songArtBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            loadArtworkBytes(contextLocal, song)
+            if (!song.customCoverUri.isNullOrEmpty()) {
+                try {
+                    contextLocal.contentResolver.openInputStream(Uri.parse(song.customCoverUri))?.use { it.readBytes() }
+                } catch(e: Exception) {
+                    MusicScanner.getArtworkBytes(song.path)
+                }
+            } else {
+                MusicScanner.getArtworkBytes(song.path)
+            }
         }
     }
     var artBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
@@ -312,12 +300,8 @@ fun FullPlayerScreen(
                                 color = EmeraldGreen,
                                 letterSpacing = 2.sp
                             )
-                            if (!song.path.startsWith("ytm://")) {
-                                IconButton(onClick = { showMetaDetailsDialog = true }) {
-                                    Icon(Icons.Default.Info, contentDescription = "Details", tint = Color.White, modifier = Modifier.size(20.dp))
-                                }
-                            } else {
-                                Spacer(modifier = Modifier.size(48.dp))
+                            IconButton(onClick = { showMetaDetailsDialog = true }) {
+                                Icon(Icons.Default.Info, contentDescription = "Details", tint = Color.White, modifier = Modifier.size(20.dp))
                             }
                         }
 
@@ -576,20 +560,12 @@ fun FullPlayerScreen(
                                         .clickable { viewModel.playerController.togglePlay() },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    if (isBuffering) {
-                                        CircularProgressIndicator(
-                                            color = SoftWhite,
-                                            modifier = Modifier.size(26.dp),
-                                            strokeWidth = 3.dp
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                            contentDescription = "Play/Pause",
-                                            tint = SoftWhite,
-                                            modifier = Modifier.size(30.dp)
-                                        )
-                                    }
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                        contentDescription = "Play/Pause",
+                                        tint = SoftWhite,
+                                        modifier = Modifier.size(30.dp)
+                                    )
                                 }
                             }
 
@@ -698,12 +674,8 @@ fun FullPlayerScreen(
                             letterSpacing = 2.sp
                         )
 
-                        if (!song.path.startsWith("ytm://")) {
-                            IconButton(onClick = { showMetaDetailsDialog = true }) {
-                                Icon(Icons.Default.Info, contentDescription = "Details", tint = Color.White)
-                            }
-                        } else {
-                            Spacer(modifier = Modifier.size(48.dp))
+                        IconButton(onClick = { showMetaDetailsDialog = true }) {
+                            Icon(Icons.Default.Info, contentDescription = "Details", tint = Color.White)
                         }
                     }
 
@@ -972,15 +944,12 @@ fun FullPlayerScreen(
                                     .bounceClick { viewModel.playerController.togglePlay() },
                                 contentAlignment = Alignment.Center
                             ) {
-                                if (isBuffering) {
-
-                                    CircularProgressIndicator(color = SoftWhite, modifier = Modifier.size(26.dp), strokeWidth = 3.dp)
-
-                                } else {
-
-                                    Icon(imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, contentDescription = "Play/Pause", tint = SoftWhite, modifier = Modifier.size(32.dp))
-
-                                }
+                                Icon(
+                                    imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = "Play/Pause",
+                                    tint = SoftWhite,
+                                    modifier = Modifier.size(32.dp)
+                                )
                             }
                         }
 
@@ -1515,7 +1484,7 @@ fun SynchronizedLyricsLayout(
     var songArtBytes2 by remember(song.path, song.customCoverUri, song.dateModified) { mutableStateOf<ByteArray?>(null) }
     LaunchedEffect(song.path, song.dateModified) {
         songArtBytes2 = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            loadArtworkBytes(contextLocal, song)
+            com.example.utils.MusicScanner.getArtworkBytes(song.path)
         }
     }
     var artBitmap2 by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
@@ -1984,7 +1953,15 @@ fun SongMetadataEditScreen(
     var songArtBytes by remember(song.path, customCoverUri, song.dateModified) { mutableStateOf<ByteArray?>(null) }
     LaunchedEffect(song.path, customCoverUri, song.dateModified) {
         songArtBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            loadArtworkBytes(contextLocal, song.copy(customCoverUri = customCoverUri?.toString()))
+            if (customCoverUri != null) {
+                try {
+                    contextLocal.contentResolver.openInputStream(customCoverUri!!)?.use { it.readBytes() }
+                } catch(e: Exception) {
+                    com.example.utils.MusicScanner.getArtworkBytes(song.path)
+                }
+            } else {
+                com.example.utils.MusicScanner.getArtworkBytes(song.path)
+            }
         }
     }
     var artBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
