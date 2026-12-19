@@ -44,7 +44,11 @@ class MusicPlayerController(
         // Chunked range reads keep googlevideo streams alive past the
         // ~1 MiB cutoff some clients get without a PO token.
         val chunkedFactory = androidx.media3.datasource.DataSource.Factory {
-            ChunkedDataSource(defaultFactory.createDataSource())
+            if (chunkingEnabled) {
+                ChunkedDataSource(defaultFactory.createDataSource())
+            } else {
+                defaultFactory.createDataSource()
+            }
         }
         val mediaSourceFactory =
             androidx.media3.exoplayer.source.DefaultMediaSourceFactory(appContext)
@@ -130,6 +134,7 @@ class MusicPlayerController(
                 // and resume where playback stopped, like ArchiveTune does.
                 if (onlineMode && !onlineRecoveryTried && _currentIndex.value in _queue.value.indices) {
                     onlineRecoveryTried = true
+                    chunkingEnabled = false
                     val resumeAt = exoPlayer.currentPosition
                     val index = _currentIndex.value
                     scope.launch {
@@ -137,8 +142,10 @@ class MusicPlayerController(
                     }
                     return
                 }
-                _playbackError.value =
-                    "Gagal memutar: ${error.errorCodeName} (${error.cause?.message ?: error.message})"
+                val causes = generateSequence(error as Throwable) { it.cause }
+                    .map { "${it.javaClass.simpleName}: ${it.message}" }
+                    .joinToString(" <- ")
+                _playbackError.value = "Gagal memutar: ${error.errorCodeName} $causes"
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -217,6 +224,8 @@ class MusicPlayerController(
     private var onlineMode = false
     private var onlineResolveJob: Job? = null
     private var onlineRecoveryTried = false
+    @Volatile
+    private var chunkingEnabled = true
 
     fun playOnline(song: Song, playQueue: List<Song>) {
         val songIndex = playQueue.indexOfFirst { it.id == song.id }
@@ -241,7 +250,7 @@ class MusicPlayerController(
         _currentIndex.value = index
         _currentSong.value = song
         _isBuffering.value = true
-        if (resumeAtMs == 0L) onlineRecoveryTried = false
+        if (resumeAtMs == 0L) { onlineRecoveryTried = false; chunkingEnabled = true }
         _playbackPosition.value = resumeAtMs
         _duration.value = song.duration
         onlineResolveJob?.cancel()
