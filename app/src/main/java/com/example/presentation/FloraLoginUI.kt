@@ -10,6 +10,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -53,6 +54,7 @@ fun OnlineLoginScreen(
 
         AndroidView(
             modifier = Modifier.fillMaxSize(),
+            onRelease = { it.destroy() },
             factory = { context ->
                 WebView(context).apply {
                     settings.javaScriptEnabled = true
@@ -62,14 +64,17 @@ fun OnlineLoginScreen(
                     CookieManager.getInstance().setAcceptCookie(true)
                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                     webViewClient = object : WebViewClient() {
+                        private var finished = false
                         override fun onPageFinished(view: WebView?, url: String?) {
                             super.onPageFinished(view, url)
-                            if (url != null && url.contains("music.youtube.com")) {
+                            val host = url?.let { android.net.Uri.parse(it).host }
+                            if (!finished && host == "music.youtube.com") {
                                 val cookies = CookieManager.getInstance()
                                     .getCookie("https://music.youtube.com")
                                 if (!cookies.isNullOrBlank() &&
                                     (cookies.contains("SAPISID=") || cookies.contains("__Secure-3PAPISID="))
                                 ) {
+                                    finished = true
                                     viewModel.saveOnlineSession(cookies)
                                     onDone()
                                 }

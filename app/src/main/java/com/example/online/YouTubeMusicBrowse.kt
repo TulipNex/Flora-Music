@@ -2,8 +2,8 @@ package com.example.online
 
 import com.example.domain.model.Song
 import kotlinx.coroutines.Dispatchers
-import async
-import coroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient

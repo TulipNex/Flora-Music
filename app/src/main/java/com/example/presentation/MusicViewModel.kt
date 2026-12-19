@@ -850,13 +850,32 @@ class MusicViewModel(
         }
     }
 
-    // Favorite toggle
+    // Favorite toggle. Online songs are not in the local DB, so their
+    // favorites persist as a set of videoIds in preferences instead.
     fun toggleFavorite(song: Song) {
         viewModelScope.launch {
             val newFavState = !song.isFavorite
-            repository.setSongFavorite(song.id, newFavState)
+            if (com.example.online.YouTubeMusicClient.isOnline(song)) {
+                val prefs = getApplication<Application>()
+                    .getSharedPreferences("flora_prefs", android.content.Context.MODE_PRIVATE)
+                val favorites = (prefs.getStringSet("online_favorites", emptySet()) ?: emptySet())
+                    .toMutableSet()
+                val videoId = com.example.online.YouTubeMusicClient.videoIdOf(song)
+                if (newFavState) favorites.add(videoId) else favorites.remove(videoId)
+                prefs.edit().putStringSet("online_favorites", favorites).apply()
+            } else {
+                repository.setSongFavorite(song.id, newFavState)
+            }
             playerController.updateCurrentSongReference(song.copy(isFavorite = newFavState))
         }
+    }
+
+    fun isOnlineFavorite(song: Song): Boolean {
+        if (!com.example.online.YouTubeMusicClient.isOnline(song)) return song.isFavorite
+        val prefs = getApplication<Application>()
+            .getSharedPreferences("flora_prefs", android.content.Context.MODE_PRIVATE)
+        val favorites = prefs.getStringSet("online_favorites", emptySet()) ?: emptySet()
+        return favorites.contains(com.example.online.YouTubeMusicClient.videoIdOf(song))
     }
 
     // Playback control wrappers
@@ -871,35 +890,52 @@ class MusicViewModel(
             .edit()
             .putBoolean("online_mode", enabled)
             .apply()
+        if (enabled) loadOnlineHome()
     }
 
     private var onlineSearchJob: kotlinx.coroutines.Job? = null
+    private var onlineSearchToken = 0
+    private var onlineCollectionToken = 0
+    private var onlineRadioToken = 0
 
     fun searchOnline(query: String) {
         val q = query.trim()
-        if (q.isEmpty()) return
+        if (q.isEmpty()) {
+            _onlineResults.value = emptyList()
+            _onlineCards.value = emptyList()
+            _onlineError.value = null
+            return
+        }
         onlineSearchJob?.cancel()
+        // Token guards against a slow earlier search (blocking OkHttp
+        // calls ignore coroutine cancellation) overwriting a newer one.
+        val token = ++onlineSearchToken
         onlineSearchJob = viewModelScope.launch {
             _onlineSearching.value = true
             _onlineError.value = null
             try {
                 val (songs, cards) = com.example.online.YouTubeMusicBrowse.searchAll(q)
+                if (token != onlineSearchToken) return@launch
                 _onlineResults.value = songs
                 _onlineCards.value = cards
-                if (_onlineResults.value.isEmpty()) {
+                if (songs.isEmpty() && cards.isEmpty()) {
                     _onlineError.value = "Tidak ada hasil untuk \"$q\""
                 }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                _onlineError.value = e.message ?: "Pencarian gagal. Periksa koneksi internet."
+                if (token == onlineSearchToken) {
+                    _onlineError.value = e.message ?: "Pencarian gagal. Periksa koneksi internet."
+                }
             } finally {
-                _onlineSearching.value = false
+                if (token == onlineSearchToken) _onlineSearching.value = false
             }
         }
     }
 
     fun playOnlineSong(song: Song, queue: List<Song>) {
-        playerController.playOnline(song, queue)
+        val marked = queue.map { it.copy(isFavorite = isOnlineFavorite(it)) }
+        val current = marked.firstOrNull { it.id == song.id } ?: song
+        playerController.playOnline(current, marked)
     }
 
     // --- Online stage 2: home shelves, collections, radio ---
@@ -920,11 +956,12 @@ class MusicViewModel(
 
     fun loadOnlineHome(force: Boolean = false) {
         if (onlineHomeLoaded && !force) return
-        onlineHomeLoaded = true
         viewModelScope.launch {
             _onlineLoading.value = true
             try {
                 _onlineShelves.value = com.example.online.YouTubeMusicBrowse.home()
+                onlineHomeLoaded = true
+                _onlineError.value = null
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 _onlineError.value = e.message ?: "Gagal memuat beranda online"
@@ -935,16 +972,21 @@ class MusicViewModel(
     }
 
     fun openOnlineCollection(browseId: String) {
+        val token = ++onlineCollectionToken
         viewModelScope.launch {
             _onlineLoading.value = true
             _onlineCollection.value = null
+            _onlineError.value = null
             try {
-                _onlineCollection.value = com.example.online.YouTubeMusicBrowse.collection(browseId)
+                val collection = com.example.online.YouTubeMusicBrowse.collection(browseId)
+                if (token == onlineCollectionToken) _onlineCollection.value = collection
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                _onlineError.value = e.message ?: "Gagal membuka halaman"
+                if (token == onlineCollectionToken) {
+                    _onlineError.value = e.message ?: "Gagal membuka halaman"
+                }
             } finally {
-                _onlineLoading.value = false
+                if (token == onlineCollectionToken) _onlineLoading.value = false
             }
         }
     }
@@ -955,13 +997,18 @@ class MusicViewModel(
 
     /** Plays a song and continues with its YouTube Music radio queue. */
     fun playOnlineRadio(song: Song) {
+        val token = ++onlineRadioToken
         playerController.playOnline(song, listOf(song))
         viewModelScope.launch {
             try {
                 val radio = com.example.online.YouTubeMusicBrowse.radio(
                     com.example.online.YouTubeMusicClient.videoIdOf(song)
                 )
-                if (radio.size > 1) {
+                // Only extend if this radio request is still the latest
+                // and its song is still the one playing.
+                if (token == onlineRadioToken && radio.size > 1 &&
+                    playerController.currentSong.value?.path == song.path
+                ) {
                     val queue = listOf(song) + radio.filter { it.id != song.id }
                     playerController.extendOnlineQueue(queue)
                 }
@@ -1000,6 +1047,8 @@ class MusicViewModel(
     }
 
     fun logoutOnline() {
+        android.webkit.CookieManager.getInstance().removeAllCookies(null)
+        android.webkit.CookieManager.getInstance().flush()
         com.example.online.YouTubeMusicClient.sessionCookies = null
         _onlineLoggedIn.value = false
         onlineHomeLoaded = false
@@ -1014,12 +1063,15 @@ class MusicViewModel(
         _downloadingIds.value = _downloadingIds.value + song.id
         viewModelScope.launch {
             try {
-                val file = com.example.online.OnlineDownloader.download(
+                val result = com.example.online.OnlineDownloader.download(
                     getApplication<Application>(), song
                 )
-                android.media.MediaScannerConnection.scanFile(
-                    getApplication<Application>(), arrayOf(file.absolutePath), null, null
-                )
+                if (!result.startsWith("content://")) {
+                    android.media.MediaScannerConnection.scanFile(
+                        getApplication<Application>(), arrayOf(result), null, null
+                    )
+                }
+                _onlineError.value = "Unduhan selesai: ${song.title} (Music/Flora)"
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 _onlineError.value = "Unduhan gagal: ${e.message}"
@@ -1043,6 +1095,9 @@ class MusicViewModel(
     }
 
     fun addSongToPlaylist(playlistId: Long, songId: Long) {
+        // Online songs (negative ids) have no local row to join against;
+        // inserting would create orphan playlist entries.
+        if (songId < 0) return
         viewModelScope.launch {
             repository.addSongToPlaylist(playlistId, songId)
         }
