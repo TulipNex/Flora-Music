@@ -159,9 +159,11 @@ object YouTubeMusicClient {
     /** Resolves a playable audio stream for [videoId], with the
      *  User-Agent of the client that obtained it (googlevideo URLs are
      *  tied to that client). */
-    suspend fun stream(videoId: String): StreamInfo = withContext(Dispatchers.IO) {
+    suspend fun stream(videoId: String, startClient: Int = 0): StreamInfo = withContext(Dispatchers.IO) {
         var lastError: Exception? = null
-        for (client in PLAYER_CLIENTS) {
+        val clients = PLAYER_CLIENTS.drop(startClient % PLAYER_CLIENTS.size) +
+            PLAYER_CLIENTS.take(startClient % PLAYER_CLIENTS.size)
+        for (client in clients) {
             // A cancelled resolve (song changed / Stop) must not keep
             // trying the remaining clients for a song nobody wants.
             ensureActive()
@@ -185,15 +187,9 @@ object YouTubeMusicClient {
         val extra: Map<String, Any>
     )
 
+    // ANDROID_VR first: its URLs survive chunked range reads best.
+    // VISIONOS URLs can 403 mid-song (seen at ~1:26 on device).
     private val PLAYER_CLIENTS = listOf(
-        PlayerClient(
-            name = "VISIONOS", id = "101", version = "1.02",
-            userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-            extra = mapOf(
-                "deviceMake" to "Apple", "deviceModel" to "RealityDevice17,1",
-                "osName" to "visionOS", "osVersion" to "26.5.23O471"
-            )
-        ),
         PlayerClient(
             name = "ANDROID_VR", id = "28", version = "1.65.10",
             userAgent = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
@@ -209,6 +205,14 @@ object YouTubeMusicClient {
             extra = mapOf(
                 "deviceMake" to "Apple", "deviceModel" to "iPhone16,2",
                 "osName" to "iPhone", "osVersion" to "18.3.2.22D82"
+            )
+        ),
+        PlayerClient(
+            name = "VISIONOS", id = "101", version = "1.02",
+            userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+            extra = mapOf(
+                "deviceMake" to "Apple", "deviceModel" to "RealityDevice17,1",
+                "osName" to "visionOS", "osVersion" to "26.5.23O471"
             )
         )
     )

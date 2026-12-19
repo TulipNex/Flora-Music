@@ -171,7 +171,12 @@ class MusicPlayerController(
                 // and resume where playback stopped, like ArchiveTune does.
                 if (onlineMode && !onlineRecoveryTried && _currentIndex.value in _queue.value.indices) {
                     onlineRecoveryTried = true
-                    chunkingEnabled = false
+                    // A mid-song 403 means this client's URL died;
+                    // recovery rotates to the next client and keeps
+                    // chunking on. Only a failure at 0:00 also tries
+                    // without chunking.
+                    onlineClientRotation++
+                    if (exoPlayer.currentPosition == 0L) chunkingEnabled = false
                     val resumeAt = exoPlayer.currentPosition
                     onlineRecoveryResumeAtMs = resumeAt
                     val index = _currentIndex.value
@@ -326,6 +331,7 @@ class MusicPlayerController(
     private var onlinePendingSeekMs = 0L
     private var onlineRecoveryTried = false
     private var onlineRecoveryResumeAtMs = 0L
+    private var onlineClientRotation = 0
     @Volatile
     private var chunkingEnabled = true
 
@@ -378,6 +384,7 @@ class MusicPlayerController(
             onlineRecoveryTried = false
             onlineRecoveryResumeAtMs = 0L
             chunkingEnabled = true
+            onlineClientRotation = 0
         }
         _playWhenReady.value = onlinePlayWhenReady
         onlinePendingSeekMs = resumeAtMs
@@ -387,7 +394,8 @@ class MusicPlayerController(
         onlineResolveJob = scope.launch {
             try {
                 val stream = com.example.online.YouTubeMusicClient.stream(
-                    com.example.online.YouTubeMusicClient.videoIdOf(song)
+                    com.example.online.YouTubeMusicClient.videoIdOf(song),
+                    startClient = onlineClientRotation
                 )
                 val url = stream.url
                 // The blocking resolve may return after this job was
