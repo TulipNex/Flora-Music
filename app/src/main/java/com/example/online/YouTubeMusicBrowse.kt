@@ -2,6 +2,8 @@ package com.example.online
 
 import com.example.domain.model.Song
 import kotlinx.coroutines.Dispatchers
+import async
+import coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -54,17 +56,34 @@ object YouTubeMusicBrowse {
 
     /** Mixed search: songs plus album/artist/playlist cards. */
     suspend fun searchAll(query: String): Pair<List<Song>, List<OnlineCard>> =
-        withContext(Dispatchers.IO) {
-            val songs = YouTubeMusicClient.searchSongs(query)
-            val root = post("search", JSONObject().put("query", query))
-            val cards = mutableListOf<OnlineCard>()
-            collect(root, "musicTwoRowItemRenderer") { parseCard(it)?.let(cards::add) }
-            collect(root, "musicResponsiveListItemRenderer") { item ->
-                parseCardFromListItem(item)?.let { card ->
-                    if (card.browseId != null || card.playlistId != null) cards.add(card)
-                }
+        coroutineScope {
+            // Parallel, and one side failing does not lose the other.
+            val songsDeferred = async(Dispatchers.IO) {
+                runCatching { YouTubeMusicClient.searchSongs(query) }.getOrDefault(emptyList())
             }
-            songs to cards.distinctBy { it.browseId ?: it.playlistId ?: it.title }
+            val cardsDeferred = async(Dispatchers.IO) {
+                runCatching {
+                    val root = post("search", JSONObject().put("query", query))
+                    val cards = mutableListOf<OnlineCard>()
+                    collect(root, "musicTwoRowItemRenderer") { parseCard(it)?.let(cards::add) }
+                    collect(root, "musicResponsiveListItemRenderer") { item ->
+                        parseCardFromListItem(item)?.let { card ->
+                            if (card.browseId != null || card.playlistId != null) cards.add(card)
+                        }
+                    }
+                    cards.distinctBy {
+                        (it.browseId ?: it.playlistId ?: it.title)
+                            .removePrefix("VL")
+                    }
+                }.getOrDefault(emptyList())
+            }
+            val songs = songsDeferred.await()
+            val cards = cardsDeferred.await()
+            if (songs.isEmpty() && cards.isEmpty()) {
+                // Both failed or genuinely no results: surface via empty
+                // results; the caller shows the "no results" message.
+            }
+            songs to cards
         }
 
     /** Album (MPRE…), artist (UC…) or playlist (VL…/PL…) page. */
@@ -81,7 +100,10 @@ object YouTubeMusicBrowse {
 
         val songs = mutableListOf<Song>()
         val seen = mutableSetOf<String>()
-        collect(root, "musicResponsiveListItemRenderer") { item ->
+        // Prefer the main track shelf so artist pages do not mix in
+        // items from other shelves; fall back to the whole page.
+        val mainShelf = findFirst(root, "musicShelfRenderer")
+        collect(mainShelf ?: root, "musicResponsiveListItemRenderer") { item ->
             YouTubeMusicClient.parseListItem(item, defaultArtist = "", defaultAlbum = title)
                 ?.let { if (seen.add(YouTubeMusicClient.videoIdOf(it))) songs.add(it) }
         }
@@ -110,7 +132,7 @@ object YouTubeMusicBrowse {
             val thumb = findThumbnail(item)?.replace(Regex("""=w\d+-h\d+"""), "=w544-h544")
             songs.add(
                 Song(
-                    id = -vid.hashCode().toLong().let { if (it == 0L) -1L else it },
+                    id = YouTubeMusicClient.stableId(vid),
                     title = title,
                     artist = artist,
                     album = "",
@@ -196,7 +218,10 @@ object YouTubeMusicBrowse {
             .post(body.toString().toRequestBody(jsonType))
         val cookie = YouTubeMusicClient.cookieHeader()
         builder.header("Cookie", cookie ?: "SOCS=CAISAiAD")
-        YouTubeMusicClient.authorizationHeader()?.let { builder.header("Authorization", it) }
+        YouTubeMusicClient.authorizationHeader()?.let {
+            builder.header("Authorization", it)
+            builder.header("X-Goog-AuthUser", "0")
+        }
         val text = http.newCall(builder.build()).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Permintaan gagal (HTTP ${resp.code})")
             resp.body?.string() ?: throw IllegalStateException("Respons kosong")

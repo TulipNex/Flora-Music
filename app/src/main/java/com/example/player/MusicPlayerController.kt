@@ -85,6 +85,9 @@ class MusicPlayerController(
     private val _sleepTimerSecondsLeft = MutableStateFlow<Int?>(null)
     val sleepTimerSecondsLeft: StateFlow<Int?> = _sleepTimerSecondsLeft.asStateFlow()
 
+    private val _isBuffering = MutableStateFlow(false)
+    val isBuffering: StateFlow<Boolean> = _isBuffering.asStateFlow()
+
     private val _playbackError = MutableStateFlow<String?>(null)
     val playbackError: StateFlow<String?> = _playbackError.asStateFlow()
 
@@ -118,10 +121,22 @@ class MusicPlayerController(
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 Log.e(tag, "ExoPlayer playback error: ${error.errorCodeName}", error)
                 _isPlaying.value = false
+                // Online streams expire / get cut: resolve a fresh URL once
+                // and resume where playback stopped, like ArchiveTune does.
+                if (onlineMode && !onlineRecoveryTried && _currentIndex.value in _queue.value.indices) {
+                    onlineRecoveryTried = true
+                    val resumeAt = exoPlayer.currentPosition
+                    val index = _currentIndex.value
+                    scope.launch {
+                        playOnlineAt(index, resumeAt)
+                    }
+                    return
+                }
                 _playbackError.value = "Gagal memutar: ${error.errorCodeName}"
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                _isBuffering.value = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     _duration.value = exoPlayer.duration.coerceAtLeast(0L)
                 } else if (playbackState == Player.STATE_ENDED) {
@@ -148,6 +163,13 @@ class MusicPlayerController(
                     val nextIndex = _currentIndex.value + 1
                     when {
                         _repeatMode.value == Player.REPEAT_MODE_ONE -> playOnlineAt(_currentIndex.value)
+                        _shuffleMode.value && _queue.value.size > 1 -> {
+                            var randomIndex = _currentIndex.value
+                            while (randomIndex == _currentIndex.value) {
+                                randomIndex = _queue.value.indices.random()
+                            }
+                            playOnlineAt(randomIndex)
+                        }
                         nextIndex in _queue.value.indices -> playOnlineAt(nextIndex)
                         _repeatMode.value == Player.REPEAT_MODE_ALL && _queue.value.isNotEmpty() -> playOnlineAt(0)
                         else -> _isPlaying.value = false
@@ -188,6 +210,7 @@ class MusicPlayerController(
     // because they expire and resolving a whole queue upfront is wasteful.
     private var onlineMode = false
     private var onlineResolveJob: Job? = null
+    private var onlineRecoveryTried = false
 
     fun playOnline(song: Song, playQueue: List<Song>) {
         val songIndex = playQueue.indexOfFirst { it.id == song.id }
@@ -207,11 +230,13 @@ class MusicPlayerController(
         if (index >= 0) _currentIndex.value = index
     }
 
-    private fun playOnlineAt(index: Int) {
+    private fun playOnlineAt(index: Int, resumeAtMs: Long = 0L) {
         val song = _queue.value.getOrNull(index) ?: return
         _currentIndex.value = index
         _currentSong.value = song
-        _playbackPosition.value = 0L
+        _isBuffering.value = true
+        if (resumeAtMs == 0L) onlineRecoveryTried = false
+        _playbackPosition.value = resumeAtMs
         _duration.value = song.duration
         onlineResolveJob?.cancel()
         onlineResolveJob = scope.launch {
@@ -238,6 +263,7 @@ class MusicPlayerController(
                         .build()
                 )
                 exoPlayer.prepare()
+                if (resumeAtMs > 0) exoPlayer.seekTo(resumeAtMs)
                 exoPlayer.play()
                 exoPlayer.shuffleModeEnabled = false
                 exoPlayer.repeatMode = Player.REPEAT_MODE_OFF
@@ -253,6 +279,12 @@ class MusicPlayerController(
     }
 
     fun play(song: Song, playQueue: List<Song>) {
+        // Route by song kind so every caller (queue dialog, lists, ...)
+        // works for online songs without knowing about streaming.
+        if (com.example.online.YouTubeMusicClient.isOnline(song)) {
+            playOnline(song, playQueue)
+            return
+        }
         val songIndex = playQueue.indexOfFirst { it.id == song.id }
         if (songIndex == -1) return
         onlineMode = false
@@ -335,6 +367,14 @@ class MusicPlayerController(
 
     fun next() {
         if (onlineMode) {
+            if (_shuffleMode.value && _queue.value.size > 1) {
+                var nextIndex = _currentIndex.value
+                while (nextIndex == _currentIndex.value) {
+                    nextIndex = _queue.value.indices.random()
+                }
+                playOnlineAt(nextIndex)
+                return
+            }
             val nextIndex = _currentIndex.value + 1
             if (nextIndex in _queue.value.indices) playOnlineAt(nextIndex)
             else if (_repeatMode.value == Player.REPEAT_MODE_ALL && _queue.value.isNotEmpty()) playOnlineAt(0)
@@ -371,7 +411,9 @@ class MusicPlayerController(
 
     fun setShuffle(enabled: Boolean) {
         _shuffleMode.value = enabled
-        exoPlayer.shuffleModeEnabled = enabled
+        // Online queue is held by the controller; ExoPlayer shuffle must
+        // stay off there (single item loaded).
+        exoPlayer.shuffleModeEnabled = enabled && !onlineMode
     }
 
     fun toggleRepeatMode() {
@@ -381,7 +423,9 @@ class MusicPlayerController(
             else -> Player.REPEAT_MODE_OFF
         }
         _repeatMode.value = nextMode
-        exoPlayer.repeatMode = nextMode
+        // Online repeat is handled by the controller on track end;
+        // ExoPlayer repeat would loop the single loaded item forever.
+        exoPlayer.repeatMode = if (onlineMode) Player.REPEAT_MODE_OFF else nextMode
     }
 
     fun setPlaybackSpeed(speed: Float) {
