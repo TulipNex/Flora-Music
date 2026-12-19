@@ -162,20 +162,10 @@ class MusicService : MediaLibraryService() {
                 val currentSong = app.playerController.currentSong.value
                 if (currentSong != null) {
                     val newFav = !currentSong.isFavorite
-                    val updated = currentSong.copy(isFavorite = newFav)
-                    app.playerController.updateCurrentSongReference(updated)
+                    currentSong.isFavorite = newFav
                     serviceScope.launch {
-                        if (com.example.online.YouTubeMusicClient.isOnline(currentSong)) {
-                            val prefs = getSharedPreferences("flora_prefs", MODE_PRIVATE)
-                            val favorites = (prefs.getStringSet("online_favorites", emptySet())
-                                ?: emptySet()).toMutableSet()
-                            val videoId = com.example.online.YouTubeMusicClient.videoIdOf(currentSong)
-                            if (newFav) favorites.add(videoId) else favorites.remove(videoId)
-                            prefs.edit().putStringSet("online_favorites", favorites).apply()
-                        } else {
-                            app.repository.setSongFavorite(currentSong.id, newFav)
-                        }
-                        updateNotification(updated, app.playerController.isPlaying.value)
+                        app.repository.setSongFavorite(currentSong.id, newFav)
+                        updateNotification(currentSong, app.playerController.isPlaying.value)
                     }
                 }
             }
@@ -279,43 +269,13 @@ class MusicService : MediaLibraryService() {
         return builder.build()
     }
 
-    private val artworkCache = mutableMapOf<String, Bitmap>()
-
     private fun loadArtworkBitmap(song: Song?): Bitmap? {
         if (song == null) return null
         return try {
             if (!song.customCoverUri.isNullOrEmpty()) {
-                if (song.customCoverUri.startsWith("http")) {
-                    // Online cover URL; cached per song path. Fetched off
-                    // the main thread, then the notification is refreshed.
-                    val cached = artworkCache[song.path]
-                    if (cached != null) return cached
-                    val coverUrl = song.customCoverUri
-                    val key = song.path
-                    Thread {
-                        try {
-                            val bytes = java.net.URL(coverUrl).openStream().use { it.readBytes() }
-                            val bitmap = decodeSampledBitmap(bytes)
-                            if (bitmap != null) {
-                                artworkCache[key] = bitmap
-                                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                    val app = application as com.example.FloraApplication
-                                    updateNotification(
-                                        app.playerController.currentSong.value,
-                                        app.playerController.isPlaying.value
-                                    )
-                                }
-                            }
-                        } catch (e: Exception) {
-                            // keep placeholder artwork
-                        }
-                    }.start()
-                    null
-                } else {
-                    val uri = Uri.parse(song.customCoverUri)
-                    contentResolver.openInputStream(uri)?.use { stream ->
-                        decodeSampledBitmap(stream.readBytes())
-                    }
+                val uri = Uri.parse(song.customCoverUri)
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    decodeSampledBitmap(stream.readBytes())
                 }
             } else {
                 val cachedFile = ArtworkCacheManager.getCachedFile(this, song.path)

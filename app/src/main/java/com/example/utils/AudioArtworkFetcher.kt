@@ -21,22 +21,6 @@ class AudioArtworkFetcher(
 ) : Fetcher {
 
     override suspend fun fetch(): FetchResult? {
-        // Online songs carry their cover as an http(s) URL.
-        if (!artwork.customCoverUri.isNullOrEmpty() &&
-            artwork.customCoverUri.startsWith("http")
-        ) {
-            try {
-                val bytes = java.net.URL(artwork.customCoverUri).openStream().use { it.readBytes() }
-                val buffer = Buffer().write(bytes)
-                return SourceResult(
-                    source = ImageSource(source = buffer, context = options.context),
-                    mimeType = null,
-                    dataSource = DataSource.NETWORK
-                )
-            } catch (e: Exception) {
-                return null
-            }
-        }
         if (!artwork.customCoverUri.isNullOrEmpty()) {
             try {
                 val uri = android.net.Uri.parse(artwork.customCoverUri)
