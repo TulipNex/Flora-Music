@@ -138,7 +138,7 @@ class MusicPlayerController(
                     val resumeAt = exoPlayer.currentPosition
                     val index = _currentIndex.value
                     scope.launch {
-                        playOnlineAt(index, resumeAt)
+                        playOnlineAt(index, resumeAt, isRecovery = true)
                     }
                     return
                 }
@@ -245,12 +245,14 @@ class MusicPlayerController(
         if (index >= 0) _currentIndex.value = index
     }
 
-    private fun playOnlineAt(index: Int, resumeAtMs: Long = 0L) {
+    private fun playOnlineAt(index: Int, resumeAtMs: Long = 0L, isRecovery: Boolean = false) {
         val song = _queue.value.getOrNull(index) ?: return
         _currentIndex.value = index
         _currentSong.value = song
         _isBuffering.value = true
-        if (resumeAtMs == 0L) { onlineRecoveryTried = false; chunkingEnabled = true }
+        // A recovery retry must keep chunking off and the tried-flag set
+        // even when playback failed at 0:00 (resumeAtMs == 0).
+        if (!isRecovery) { onlineRecoveryTried = false; chunkingEnabled = true }
         _playbackPosition.value = resumeAtMs
         _duration.value = song.duration
         onlineResolveJob?.cancel()
