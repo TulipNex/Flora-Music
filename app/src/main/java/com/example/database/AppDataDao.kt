@@ -71,6 +71,21 @@ interface PlaylistDao {
     @Query("DELETE FROM playlist_songs WHERE playlistId = :playlistId")
     suspend fun deletePlaylistSongs(playlistId: Long)
 
+    @Query("DELETE FROM playlist_songs WHERE songId IN (:songIds)")
+    suspend fun deletePlaylistSongsForSongs(songIds: List<Long>)
+
+    @Query("DELETE FROM playlist_songs")
+    suspend fun clearAllPlaylistSongs()
+
+    @Query("SELECT * FROM playlists WHERE id = :playlistId")
+    suspend fun getPlaylistById(playlistId: Long): Playlist?
+
+    @Query(
+        "SELECT COUNT(*) FROM playlist_songs " +
+            "WHERE playlistId = :playlistId AND songId = :songId"
+    )
+    suspend fun countPlaylistSong(playlistId: Long, songId: Long): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun addSongToPlaylist(map: PlaylistSongMap)
 

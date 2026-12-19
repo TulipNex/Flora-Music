@@ -2,6 +2,7 @@ package com.example.online
 
 import com.example.domain.model.Song
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -161,9 +162,13 @@ object YouTubeMusicClient {
     suspend fun stream(videoId: String): StreamInfo = withContext(Dispatchers.IO) {
         var lastError: Exception? = null
         for (client in PLAYER_CLIENTS) {
+            // A cancelled resolve (song changed / Stop) must not keep
+            // trying the remaining clients for a song nobody wants.
+            ensureActive()
             try {
                 return@withContext playerStream(videoId, client)
             } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 lastError = e
             }
         }

@@ -38,6 +38,12 @@ import java.io.File
 
 class MusicService : MediaLibraryService() {
     private var mediaLibrarySession: MediaLibrarySession? = null
+    // Set on Stop/task-removed: stopPlayback() changes the observed
+    // flows, and the collector below would otherwise re-post the
+    // paused notification right after stopForeground(REMOVE), so the
+    // notification the user just dismissed came straight back. The
+    // artwork thread's delayed refresh had the same effect.
+    private var stopped = false
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.Main + serviceJob)
 
@@ -146,13 +152,16 @@ class MusicService : MediaLibraryService() {
             ) { song, isPlaying, isBuffering, playWhenReady ->
                 Pair(song, isPlaying || (isBuffering && playWhenReady))
             }.collect { (song, showPause) ->
-                updateNotification(song, showPause)
+                if (!stopped) updateNotification(song, showPause)
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as FloraApplication
+        // Any start other than Stop revives a service instance that
+        // was stopping but not yet destroyed.
+        if (intent?.action != ACTION_STOP) stopped = false
         when (intent?.action) {
             ACTION_PLAY_PAUSE -> {
                 app.playerController.togglePlay()
@@ -166,22 +175,53 @@ class MusicService : MediaLibraryService() {
             ACTION_FAVORITE -> {
                 val currentSong = app.playerController.currentSong.value
                 if (currentSong != null) {
-                    val newFav = !currentSong.isFavorite
+                    val online = com.example.online.YouTubeMusicClient.isOnline(currentSong)
+                    val prefs = if (online) {
+                        getSharedPreferences("flora_prefs", MODE_PRIVATE)
+                    } else null
+                    val favorites = prefs?.let {
+                        (it.getStringSet("online_favorites", emptySet()) ?: emptySet())
+                            .toMutableSet()
+                    }
+                    val videoId = com.example.online.YouTubeMusicClient.videoIdOf(currentSong)
+                    // Online: derive from the stored set, not the song
+                    // snapshot, which can lag a toggle made elsewhere.
+                    val newFav = if (favorites != null) {
+                        videoId !in favorites
+                    } else {
+                        !currentSong.isFavorite
+                    }
                     app.playerController.updateFavoriteReference(currentSong.id, newFav)
-                    if (com.example.online.YouTubeMusicClient.isOnline(currentSong)) {
+                    if (prefs != null && favorites != null) {
                         // Synchronous read-modify-write on the main thread,
                         // like the ViewModel toggle, so rapid taps in the
                         // notification and the player cannot lose each
-                        // other's update.
-                        val prefs = getSharedPreferences("flora_prefs", MODE_PRIVATE)
-                        val favorites = (prefs.getStringSet("online_favorites", emptySet())
-                            ?: emptySet()).toMutableSet()
-                        val videoId = com.example.online.YouTubeMusicClient.videoIdOf(currentSong)
+                        // other's update. commit(), not apply(): a
+                        // force-kill right after the tap must not lose it.
                         if (newFav) favorites.add(videoId) else favorites.remove(videoId)
-                        prefs.edit().putStringSet("online_favorites", favorites).apply()
+                        prefs.edit().putStringSet("online_favorites", favorites).commit()
                     } else {
                         serviceScope.launch {
-                            app.repository.setSongFavorite(currentSong.id, newFav)
+                            try {
+                                app.repository.setSongFavorite(currentSong.id, newFav)
+                            } catch (e: Exception) {
+                                if (e is kotlinx.coroutines.CancellationException) throw e
+                                // Roll the heart back instead of leaving
+                                // it showing a state that never saved,
+                                // unless a newer toggle superseded it.
+                                val live = app.playerController.currentSong.value
+                                if (live?.id == currentSong.id && live.isFavorite == newFav) {
+                                    app.playerController.updateFavoriteReference(
+                                        currentSong.id, !newFav
+                                    )
+                                    if (!stopped) {
+                                        updateNotification(
+                                            app.playerController.currentSong.value,
+                                            showPauseNow(app)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                     // Refresh from the live current song, not the
@@ -196,6 +236,9 @@ class MusicService : MediaLibraryService() {
                 // Unconditional: a buffering/resolving song has
                 // isPlaying=false, and toggling only when playing let
                 // it start (and restart this service) after Stop.
+                // stopped first: the flow collector runs after this
+                // returns and must not re-post the notification.
+                stopped = true
                 app.playerController.stopPlayback()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -204,6 +247,30 @@ class MusicService : MediaLibraryService() {
         }
 
         val currentSong = app.playerController.currentSong.value
+        if (currentSong == null) {
+            // Started (or restarted by the system) with nothing to
+            // play: posting the placeholder "Flora Music" notification
+            // left a ghost control with no song behind it. Still call
+            // startForeground once to satisfy a foreground-service
+            // start, then remove it and stop.
+            stopped = true
+            try {
+                val notification = buildMediaNotification(null, false)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIFICATION_ID, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("MusicService", "Error starting foreground", e)
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         updateNotification(currentSong, showPauseNow(app))
 
         return super.onStartCommand(intent, flags, startId)
@@ -214,6 +281,9 @@ class MusicService : MediaLibraryService() {
             (app.playerController.isBuffering.value && app.playerController.playWhenReady.value)
 
     private fun updateNotification(song: Song?, showPause: Boolean) {
+        // No song, no notification: the collector's first emission
+        // (and a system restart) used to post a placeholder control.
+        if (stopped || song == null) return
         try {
             val notification = buildMediaNotification(song, showPause)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -516,6 +586,7 @@ class MusicService : MediaLibraryService() {
         // resolve then restarted it, or playback lost its controls).
         val active = app != null && showPauseNow(app)
         if (!active) {
+            stopped = true
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }

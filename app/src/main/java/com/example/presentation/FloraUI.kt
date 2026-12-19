@@ -248,7 +248,9 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
     val scanTotal by viewModel.scanTotal.collectAsState()
 
     val currentSong by viewModel.playerController.currentSong.collectAsState()
-    val isPlaying by viewModel.playerController.isPlaying.collectAsState()
+    // Mini player icon follows play intent, like the full player:
+    // isPlaying stays false while buffering/resolving.
+    val playWhenReady by viewModel.playerController.playWhenReady.collectAsState()
     val isBuffering by viewModel.playerController.isBuffering.collectAsState()
     val onlineMode by viewModel.onlineMode.collectAsState()
     val playbackError by viewModel.playerController.playbackError.collectAsState()
@@ -282,8 +284,8 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
                         Column(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)) {
                             MiniPlayerBar(
                                 song = song,
-                                isPlaying = isPlaying,
-                                isBuffering = isBuffering,
+                                isPlaying = playWhenReady,
+                                isBuffering = isBuffering && playWhenReady,
                                 onPlayPauseClick = { viewModel.playerController.togglePlay() },
                                 onNextClick = { viewModel.playerController.next() },
                                 onBarClick = { isFullPlayerVisible = true },
@@ -2494,6 +2496,9 @@ fun PlaylistsTab(
 
     var showCreateDialog by remember { mutableStateOf(false) }
     var newPlaylistName by remember { mutableStateOf("") }
+    // Deleting from this tab used to happen on the trash tap itself,
+    // with no confirmation (the detail screen already confirms).
+    var playlistToDelete by remember { mutableStateOf<Playlist?>(null) }
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(16.dp)) {
         Row(
@@ -2553,7 +2558,7 @@ fun PlaylistsTab(
                                 Text(play.name, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.White)
                             }
 
-                            IconButton(onClick = { viewModel.deletePlaylist(play.id) }) {
+                            IconButton(onClick = { playlistToDelete = play }) {
                                 Icon(Icons.Default.Delete, contentDescription = "Hapus", tint = Color.Red.copy(alpha = 0.8f))
                             }
                         }
@@ -2561,6 +2566,31 @@ fun PlaylistsTab(
                 }
             }
         }
+    }
+
+    playlistToDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { playlistToDelete = null },
+            title = { Text("Hapus Playlist", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = { Text("Apakah Anda yakin ingin menghapus playlist \"${target.name}\"? Tindakan ini tidak dapat dibatalkan.", color = TextSecondary) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deletePlaylist(target.id)
+                        playlistToDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.Red.copy(alpha = 0.8f))
+                ) {
+                    Text("Hapus", color = SoftWhite)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { playlistToDelete = null }) {
+                    Text("Batal", color = TextSecondary)
+                }
+            },
+            containerColor = SurfaceSlate
+        )
     }
 
     if (showCreateDialog) {
@@ -2816,7 +2846,16 @@ fun PlaylistDetailScreen(
         viewModel.selectPlaylist(playlist.id)
     }
 
-    val songsInPlaylist by viewModel.songsInSelectedPlaylist.collectAsState()
+    val selectedPlaylistId by viewModel.selectedPlaylistId.collectAsState()
+    val rawSongsInPlaylist by viewModel.songsInSelectedPlaylist.collectAsState()
+    // Until the selection catches up (LaunchedEffect runs after the
+    // first composition), the flow still holds the previous
+    // playlist's songs; don't show them under this playlist's name.
+    val songsInPlaylist = if (selectedPlaylistId == playlist.id) {
+        rawSongsInPlaylist
+    } else {
+        emptyList()
+    }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
@@ -3261,13 +3300,19 @@ fun AddToPlaylistDialog(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        viewModel.addSongToPlaylist(plat.id, song.id)
-                                        Toast.makeText(
-                                            context,
-                                            "\"${song.title}\" berhasil ditambahkan ke Playlist ${plat.name}",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                        onDismiss()
+                                        viewModel.addSongToPlaylist(plat.id, song.id) { added ->
+                                            val message = when (added) {
+                                                true ->
+                                                    "\"${song.title}\" berhasil ditambahkan ke Playlist ${plat.name}"
+                                                false ->
+                                                    "\"${song.title}\" sudah ada di Playlist ${plat.name}"
+                                                null -> "Gagal menambahkan ke Playlist ${plat.name}"
+                                            }
+                                            Toast.makeText(
+                                                context, message, Toast.LENGTH_SHORT
+                                            ).show()
+                                            onDismiss()
+                                        }
                                     }
                                     .padding(vertical = 12.dp, horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
@@ -3294,8 +3339,10 @@ fun AddToPlaylistDialog(
 
 // FORMAT MILLISECONDS AS 00:00 (min:sec)
 fun formatDuration(ms: Long): String {
-    val minutes = TimeUnit.MILLISECONDS.toMinutes(ms)
-    val seconds = TimeUnit.MILLISECONDS.toSeconds(ms) - TimeUnit.MINUTES.toSeconds(minutes)
+    // Negative values (unset duration/position) formatted as "00:-5".
+    val safeMs = ms.coerceAtLeast(0L)
+    val minutes = TimeUnit.MILLISECONDS.toMinutes(safeMs)
+    val seconds = TimeUnit.MILLISECONDS.toSeconds(safeMs) - TimeUnit.MINUTES.toSeconds(minutes)
     return String.format(Locale.US, "%02d:%02d", minutes, seconds)
 }
 

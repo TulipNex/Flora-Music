@@ -654,7 +654,11 @@ class MusicViewModel(
             if (playlistId == null) {
                 flowOf(emptyList())
             } else {
+                // Emit empty first: flatMapLatest + StateFlow otherwise
+                // keep showing the previous playlist's songs (tappable,
+                // removable) until the new Room query lands.
                 repository.getSongsInPlaylist(playlistId)
+                    .onStart { emit(emptyList()) }
             }
         },
         _blacklistedFolders
@@ -887,7 +891,9 @@ class MusicViewModel(
                 .toMutableSet()
             val videoId = com.example.online.YouTubeMusicClient.videoIdOf(song)
             if (newFavState) favorites.add(videoId) else favorites.remove(videoId)
-            prefs.edit().putStringSet("online_favorites", favorites).apply()
+            // commit(): apply()'s async write is lost on a force-kill
+            // right after the tap, resurrecting the old heart state.
+            prefs.edit().putStringSet("online_favorites", favorites).commit()
         } else {
             pendingFavoriteStates[song.id] = newFavState
             viewModelScope.launch {
@@ -1259,17 +1265,35 @@ class MusicViewModel(
     }
 
     fun deletePlaylist(playlistId: Long) {
+        if (_selectedPlaylistId.value == playlistId) {
+            _selectedPlaylistId.value = null
+        }
         viewModelScope.launch {
             repository.deletePlaylist(playlistId)
         }
     }
 
-    fun addSongToPlaylist(playlistId: Long, songId: Long) {
+    /** onResult: true = added, false = already in the playlist,
+     *  null = failed. The dialog used to toast "berhasil ditambahkan"
+     *  immediately, even for a song that was already a member. */
+    fun addSongToPlaylist(
+        playlistId: Long,
+        songId: Long,
+        onResult: (Boolean?) -> Unit = {}
+    ) {
         // Online songs (negative ids) have no local row to join against;
         // inserting would create orphan playlist entries.
-        if (songId < 0) return
+        if (songId < 0) {
+            onResult(null)
+            return
+        }
         viewModelScope.launch {
-            repository.addSongToPlaylist(playlistId, songId)
+            try {
+                onResult(repository.addSongToPlaylist(playlistId, songId))
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                onResult(null)
+            }
         }
     }
 

@@ -101,6 +101,16 @@ class MusicPlayerController(
     private val _sleepTimerSecondsLeft = MutableStateFlow<Int?>(null)
     val sleepTimerSecondsLeft: StateFlow<Int?> = _sleepTimerSecondsLeft.asStateFlow()
 
+    // The countdown reaching zero with "wait until song ends" leaves
+    // secondsLeft null while the timer is still armed; the UI needs
+    // these to show (and let the user cancel) that state instead of
+    // looking like no timer is set.
+    private val _sleepTimerWaitingForSongEnd = MutableStateFlow(false)
+    val sleepTimerWaitingForSongEnd: StateFlow<Boolean> = _sleepTimerWaitingForSongEnd.asStateFlow()
+
+    private val _sleepTimerWaitUntilFinishedFlow = MutableStateFlow(false)
+    val sleepTimerWaitUntilFinished: StateFlow<Boolean> = _sleepTimerWaitUntilFinishedFlow.asStateFlow()
+
     private val _isBuffering = MutableStateFlow(false)
     val isBuffering: StateFlow<Boolean> = _isBuffering.asStateFlow()
 
@@ -150,6 +160,11 @@ class MusicPlayerController(
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                // While a new stream resolves, the loaded item is
+                // still the previous song; its error must not trigger
+                // recovery for the incoming song (with the old song's
+                // position), cancelling the user's pick.
+                if (onlineMode && onlineResolveJob?.isActive == true) return
                 Log.e(tag, "ExoPlayer playback error: ${error.errorCodeName}", error)
                 _isPlaying.value = false
                 // Online streams expire / get cut: resolve a fresh URL once
@@ -160,8 +175,16 @@ class MusicPlayerController(
                     val resumeAt = exoPlayer.currentPosition
                     onlineRecoveryResumeAtMs = resumeAt
                     val index = _currentIndex.value
+                    val songId = _currentSong.value?.id
                     scope.launch {
-                        playOnlineAt(index, resumeAt, isRecovery = true)
+                        // A tap landing between the error and this
+                        // launch wins; recovery must not override it.
+                        if (_currentIndex.value == index &&
+                            _currentSong.value?.id == songId &&
+                            onlineResolveJob?.isActive != true
+                        ) {
+                            playOnlineAt(index, resumeAt, isRecovery = true)
+                        }
                     }
                     return
                 }
@@ -173,6 +196,10 @@ class MusicPlayerController(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                // States of the previous item while a new stream
+                // resolves would clear the incoming song's buffering
+                // flag and overwrite its duration with the old song's.
+                if (onlineMode && onlineResolveJob?.isActive == true) return
                 _isBuffering.value = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     _duration.value = exoPlayer.duration.coerceAtLeast(0L)
@@ -190,7 +217,19 @@ class MusicPlayerController(
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 super.onMediaItemTransition(mediaItem, reason)
 
-                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && _sleepTimerExpiredAndWaiting) {
+                // The previous song ending while the user's pick is
+                // still resolving must not auto-next past that pick
+                // (or fire the sleep timer on it); the incoming song
+                // supersedes the old item entirely.
+                if (onlineMode && onlineResolveJob?.isActive == true) return
+
+                // REPEAT too: with repeat-one the song never reaches
+                // ENDED/AUTO, so an expired wait-until-finished timer
+                // would otherwise never fire and loop forever.
+                if ((reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                        reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) &&
+                    _sleepTimerExpiredAndWaiting
+                ) {
                     exoPlayer.pause()
                     _sleepTimerExpiredAndWaiting = false
                     _sleepTimerWaitUntilFinished = false
@@ -351,8 +390,13 @@ class MusicPlayerController(
                     com.example.online.YouTubeMusicClient.videoIdOf(song)
                 )
                 val url = stream.url
-                httpFactory.setUserAgent(stream.userAgent)
+                // The blocking resolve may return after this job was
+                // cancelled (song changed, Stop): touching the shared
+                // User-Agent or loading the item then would break or
+                // resurrect playback the user already replaced.
+                ensureActive()
                 if (_currentSong.value?.id != song.id) return@launch
+                httpFactory.setUserAgent(stream.userAgent)
                 val metadata = androidx.media3.common.MediaMetadata.Builder()
                     .setTitle(song.title)
                     .setArtist(song.artist)
@@ -379,6 +423,9 @@ class MusicPlayerController(
                 startPlaybackService()
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                // A superseded/stopped resolve failing late must not
+                // clear the new song's item or report its error.
+                ensureActive()
                 Log.e(tag, "Online stream failed for ${song.title}", e)
                 _isPlaying.value = false
                 _isBuffering.value = false
@@ -390,6 +437,25 @@ class MusicPlayerController(
                 exoPlayer.clearMediaItems()
                 _playbackError.value = "Gagal memutar lagu online: ${e.message}"
             }
+        }
+    }
+
+    /** Plays the queue entry at [index]. Unlike play(song, queue),
+     *  this keeps duplicate entries distinct: tapping the second copy
+     *  of a song in the queue dialog must not jump to the first. */
+    fun playAt(index: Int) {
+        val song = _queue.value.getOrNull(index) ?: return
+        if (onlineMode) {
+            onlinePlayWhenReady = true
+            playOnlineAt(index)
+            return
+        }
+        if (exoPlayer.mediaItemCount == _queue.value.size) {
+            exoPlayer.seekTo(index, 0L)
+            exoPlayer.play()
+            startPlaybackService()
+        } else {
+            play(song, _queue.value)
         }
     }
 
@@ -485,7 +551,12 @@ class MusicPlayerController(
         val song = _currentSong.value
         val q = _queue.value
         if (exoPlayer.mediaItemCount == 0 && song != null && q.isNotEmpty()) {
-            if (onlineMode) playOnline(song, q) else play(song, q)
+            // Retry at the current index, not the first queue entry
+            // with this id: duplicates must stay distinct.
+            if (onlineMode && _currentIndex.value in q.indices) {
+                onlinePlayWhenReady = true
+                playOnlineAt(_currentIndex.value)
+            } else if (onlineMode) playOnline(song, q) else play(song, q)
             return
         }
         if (exoPlayer.playbackState == Player.STATE_IDLE) {
@@ -592,7 +663,15 @@ class MusicPlayerController(
     }
 
     private var _sleepTimerWaitUntilFinished = false
+        set(value) {
+            field = value
+            _sleepTimerWaitUntilFinishedFlow.value = value
+        }
     private var _sleepTimerExpiredAndWaiting = false
+        set(value) {
+            field = value
+            _sleepTimerWaitingForSongEnd.value = value
+        }
 
     fun startSleepTimer(seconds: Int, waitUntilFinished: Boolean = false) {
         sleepTimerJob?.cancel()

@@ -138,6 +138,10 @@ fun FullPlayerScreen(
 ) {
     val currentSong by viewModel.playerController.currentSong.collectAsState()
     val isPlaying by viewModel.playerController.isPlaying.collectAsState()
+    // Play intent: the play/pause button must follow this, not
+    // isPlaying, or pausing a buffering/resolving song shows no
+    // feedback (spinner forever) even though the tap worked.
+    val playWhenReady by viewModel.playerController.playWhenReady.collectAsState()
     val isBuffering by viewModel.playerController.isBuffering.collectAsState()
     val playbackPosition by viewModel.playerController.playbackPosition.collectAsState()
     val duration by viewModel.playerController.duration.collectAsState()
@@ -146,6 +150,8 @@ fun FullPlayerScreen(
     val repeatMode by viewModel.playerController.repeatMode.collectAsState()
     val playbackSpeed by viewModel.playerController.playbackSpeed.collectAsState()
     val sleepTimerVal by viewModel.playerController.sleepTimerSecondsLeft.collectAsState()
+    val sleepTimerWaiting by viewModel.playerController.sleepTimerWaitingForSongEnd.collectAsState()
+    val sleepTimerWaitUntilFinished by viewModel.playerController.sleepTimerWaitUntilFinished.collectAsState()
 
 
     var showSpeedDialog by rememberSaveable { mutableStateOf(false) }
@@ -197,7 +203,10 @@ fun FullPlayerScreen(
     var artDominantColor by remember(song.path, song.customCoverUri) { mutableStateOf<androidx.compose.ui.graphics.Color?>(null) }
     LaunchedEffect(artBitmap) {
         if (artBitmap != null) {
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            // Assign after withContext returns: assigning inside it
+            // let a cancelled computation for the previous song
+            // overwrite this song's color.
+            artDominantColor = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 try {
                     val palette = androidx.palette.graphics.Palette.from(artBitmap!!).generate()
                     val vibrant = palette.vibrantSwatch
@@ -205,9 +214,9 @@ fun FullPlayerScreen(
                     val dominant = palette.dominantSwatch
                     
                     val colorInt = lightVibrant?.rgb ?: vibrant?.rgb ?: dominant?.rgb ?: android.graphics.Color.WHITE
-                    artDominantColor = androidx.compose.ui.graphics.Color(colorInt)
+                    androidx.compose.ui.graphics.Color(colorInt)
                 } catch (e: Exception) {
-                    artDominantColor = androidx.compose.ui.graphics.Color.White
+                    androidx.compose.ui.graphics.Color.White
                 }
             }
         } else {
@@ -216,7 +225,7 @@ fun FullPlayerScreen(
     }
 
     val scaleState by animateFloatAsState(
-        targetValue = if (isPlaying) 1.0f else 0.9f,
+        targetValue = if (playWhenReady) 1.0f else 0.9f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioLowBouncy,
             stiffness = Spring.StiffnessLow
@@ -617,7 +626,7 @@ fun FullPlayerScreen(
                                         .clickable { viewModel.playerController.togglePlay() },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    if (isBuffering) {
+                                    if (isBuffering && playWhenReady) {
                                         CircularProgressIndicator(
                                             color = SoftWhite,
                                             modifier = Modifier.size(26.dp),
@@ -625,7 +634,7 @@ fun FullPlayerScreen(
                                         )
                                     } else {
                                         Icon(
-                                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                            imageVector = if (playWhenReady) Icons.Default.Pause else Icons.Default.PlayArrow,
                                             contentDescription = "Play/Pause",
                                             tint = SoftWhite,
                                             modifier = Modifier.size(30.dp)
@@ -697,10 +706,10 @@ fun FullPlayerScreen(
                                 modifier = Modifier.weight(1f).height(32.dp)
                             ) {
                                 Text(
-                                    text = if (sleepTimerVal != null) if (sleepTimerVal!! >= 3600) String.format("%02d:%02d:%02d", sleepTimerVal!! / 3600, (sleepTimerVal!! % 3600) / 60, sleepTimerVal!! % 60) else String.format("%02d:%02d", sleepTimerVal!! / 60, sleepTimerVal!! % 60) else "Timer",
+                                    text = if (sleepTimerVal != null) if (sleepTimerVal!! >= 3600) String.format("%02d:%02d:%02d", sleepTimerVal!! / 3600, (sleepTimerVal!! % 3600) / 60, sleepTimerVal!! % 60) else String.format("%02d:%02d", sleepTimerVal!! / 60, sleepTimerVal!! % 60) else if (sleepTimerWaiting) "Menunggu" else "Timer",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (sleepTimerVal != null) EmeraldGreen else EmeraldLight
+                                    color = if (sleepTimerVal != null || sleepTimerWaiting) EmeraldGreen else EmeraldLight
                                 )
                             }
 
@@ -1030,13 +1039,13 @@ fun FullPlayerScreen(
                                     .bounceClick { viewModel.playerController.togglePlay() },
                                 contentAlignment = Alignment.Center
                             ) {
-                                if (isBuffering) {
+                                if (isBuffering && playWhenReady) {
 
                                     CircularProgressIndicator(color = SoftWhite, modifier = Modifier.size(26.dp), strokeWidth = 3.dp)
 
                                 } else {
 
-                                    Icon(imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, contentDescription = "Play/Pause", tint = SoftWhite, modifier = Modifier.size(32.dp))
+                                    Icon(imageVector = if (playWhenReady) Icons.Default.Pause else Icons.Default.PlayArrow, contentDescription = "Play/Pause", tint = SoftWhite, modifier = Modifier.size(32.dp))
 
                                 }
                             }
@@ -1107,10 +1116,10 @@ fun FullPlayerScreen(
                             modifier = Modifier.weight(1f).height(38.dp)
                         ) {
                             Text(
-                                text = if (sleepTimerVal != null) if (sleepTimerVal!! >= 3600) String.format("%02d:%02d:%02d", sleepTimerVal!! / 3600, (sleepTimerVal!! % 3600) / 60, sleepTimerVal!! % 60) else String.format("%02d:%02d", sleepTimerVal!! / 60, sleepTimerVal!! % 60) else "Timer",
+                                text = if (sleepTimerVal != null) if (sleepTimerVal!! >= 3600) String.format("%02d:%02d:%02d", sleepTimerVal!! / 3600, (sleepTimerVal!! % 3600) / 60, sleepTimerVal!! % 60) else String.format("%02d:%02d", sleepTimerVal!! / 60, sleepTimerVal!! % 60) else if (sleepTimerWaiting) "Menunggu" else "Timer",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (sleepTimerVal != null) EmeraldGreen else EmeraldLight
+                                color = if (sleepTimerVal != null || sleepTimerWaiting) EmeraldGreen else EmeraldLight
                             )
                         }
 
@@ -1167,11 +1176,14 @@ fun FullPlayerScreen(
 
     if (showQueueDialog) {
         val queue by viewModel.playerController.queue.collectAsState()
+        val currentIndex by viewModel.playerController.currentIndex.collectAsState()
         QueueDialog(
             queue = queue,
-            currentSong = song,
-            onSongClick = { s ->
-                if (s.id != song.id) viewModel.playerController.play(s, queue)
+            currentIndex = currentIndex,
+            onSongClick = { index ->
+                // By index, not song id: a duplicate entry elsewhere
+                // in the queue is a different position to jump to.
+                if (index != currentIndex) viewModel.playerController.playAt(index)
                 showQueueDialog = false
             },
             onDismiss = { showQueueDialog = false }
@@ -1181,6 +1193,8 @@ fun FullPlayerScreen(
     if (showTimerDialog) {
         SleepTimerPresetsDialog(
             currentMinutes = sleepTimerVal,
+            waitingForSongEnd = sleepTimerWaiting,
+            currentWaitUntilFinished = sleepTimerWaitUntilFinished,
             onTimerSelect = { duration, waitUntilFinished ->
                 viewModel.playerController.startSleepTimer(duration, waitUntilFinished)
                 showTimerDialog = false
@@ -1311,6 +1325,9 @@ fun FullScreenLyricsView(
                 parsedLyrics = LyricState.None
             }
         } catch (e: Exception) {
+            // Cancellation means the song changed; swallowing it set
+            // parsedLyrics=None over the new song's lyrics.
+            if (e is kotlinx.coroutines.CancellationException) throw e
             android.util.Log.e("FullScreenLyricsView", "Error fetching lyrics", e)
             parsedLyrics = LyricState.None
         }
@@ -1603,16 +1620,19 @@ fun SynchronizedLyricsLayout(
     var artDominantColor by remember(song.path, song.customCoverUri) { mutableStateOf<androidx.compose.ui.graphics.Color?>(null) }
     LaunchedEffect(artBitmap2) {
         if (artBitmap2 != null) {
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            // Assign after withContext returns: assigning inside it
+            // let a cancelled computation for the previous song
+            // overwrite this song's color.
+            artDominantColor = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 try {
                     val palette = androidx.palette.graphics.Palette.from(artBitmap2!!).generate()
                     val vibrant = palette.vibrantSwatch
                     val lightVibrant = palette.lightVibrantSwatch
                     val dominant = palette.dominantSwatch
                     val colorInt = lightVibrant?.rgb ?: vibrant?.rgb ?: dominant?.rgb ?: android.graphics.Color.WHITE
-                    artDominantColor = androidx.compose.ui.graphics.Color(colorInt)
+                    androidx.compose.ui.graphics.Color(colorInt)
                 } catch (e: Exception) {
-                    artDominantColor = androidx.compose.ui.graphics.Color.White
+                    androidx.compose.ui.graphics.Color.White
                 }
             }
         } else {
@@ -1895,6 +1915,8 @@ fun PlaybackSpeedPresetsDialog(
 @Composable
 fun SleepTimerPresetsDialog(
     currentMinutes: Int?,
+    waitingForSongEnd: Boolean = false,
+    currentWaitUntilFinished: Boolean = false,
     onTimerSelect: (Int, Boolean) -> Unit,
     onCancelTimer: () -> Unit,
     onDismiss: () -> Unit
@@ -1902,7 +1924,9 @@ fun SleepTimerPresetsDialog(
     var hours by remember { mutableStateOf(currentMinutes?.let { it / 3600 } ?: 0) }
     var minutes by remember { mutableStateOf(currentMinutes?.let { (it % 3600) / 60 } ?: 0) }
     var seconds by remember { mutableStateOf(currentMinutes?.let { it % 60 } ?: 0) }
-    var waitUntilFinished by remember { mutableStateOf(false) }
+    // Reflect the armed timer's choice; always starting unchecked
+    // silently dropped "wait until finished" when re-setting it.
+    var waitUntilFinished by remember { mutableStateOf(currentWaitUntilFinished) }
 
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -1983,7 +2007,10 @@ fun SleepTimerPresetsDialog(
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (currentMinutes != null) {
+                    // Also when the countdown already expired and the
+                    // timer is only waiting for the song to end:
+                    // otherwise it could not be cancelled at all.
+                    if (currentMinutes != null || waitingForSongEnd) {
                         TextButton(onClick = {
                             onCancelTimer()
                         }) {
@@ -2447,14 +2474,16 @@ fun sizeDetail(dp: Int) = Modifier.size(dp.dp)
 @Composable
 fun QueueDialog(
     queue: List<Song>,
-    currentSong: Song?,
-    onSongClick: (Song) -> Unit,
+    currentIndex: Int,
+    onSongClick: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val currentIdx = queue.indexOfFirst { it.id == currentSong?.id }
+    // Index, not first id match: with a duplicated song in the queue
+    // the wrong copy was marked as playing.
+    val currentIdx = currentIndex
     
     val listState = rememberLazyListState(
-        initialFirstVisibleItemIndex = if (currentIdx >= 0) currentIdx else 0
+        initialFirstVisibleItemIndex = if (currentIdx in queue.indices) currentIdx else 0
     )
 
     Dialog(onDismissRequest = onDismiss) {
@@ -2502,7 +2531,7 @@ fun QueueDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { onSongClick(song) }
+                                .clickable { onSongClick(index) }
                                 .padding(vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {

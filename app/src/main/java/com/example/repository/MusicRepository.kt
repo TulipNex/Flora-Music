@@ -65,6 +65,10 @@ class MusicRepository(
 
         // 5. Apply the modifications to local database in batch
         if (idsToDelete.isNotEmpty()) {
+            // No FK cascade: membership rows for vanished songs would
+            // stay orphaned, and a later file reusing a MediaStore id
+            // would mysteriously appear in those playlists.
+            playlistDao.deletePlaylistSongsForSongs(idsToDelete)
             songDao.deleteSongsById(idsToDelete)
         }
 
@@ -165,6 +169,7 @@ class MusicRepository(
     }
 
     suspend fun clearLibrary() {
+        playlistDao.clearAllPlaylistSongs()
         songDao.clearAll()
     }
 
@@ -182,8 +187,18 @@ class MusicRepository(
         playlistDao.deletePlaylist(playlistId)
     }
 
-    suspend fun addSongToPlaylist(playlistId: Long, songId: Long) {
+    /** True if added, false if the song was already in the playlist.
+     *  Throws if either side no longer exists, instead of inserting
+     *  an orphan membership row that joins against nothing. */
+    suspend fun addSongToPlaylist(playlistId: Long, songId: Long): Boolean {
+        if (playlistDao.getPlaylistById(playlistId) == null ||
+            songDao.getSongById(songId) == null
+        ) {
+            throw IllegalStateException("Playlist atau lagu sudah tidak ada")
+        }
+        if (playlistDao.countPlaylistSong(playlistId, songId) > 0) return false
         playlistDao.addSongToPlaylist(PlaylistSongMap(playlistId, songId))
+        return true
     }
 
     suspend fun removeSongFromPlaylist(playlistId: Long, songId: Long) {
@@ -207,6 +222,7 @@ class MusicRepository(
         } catch (e: Exception) {
             e.printStackTrace()
         }
+        playlistDao.deletePlaylistSongsForSongs(listOf(song.id))
         songDao.deleteSongsById(listOf(song.id))
     }
 }
