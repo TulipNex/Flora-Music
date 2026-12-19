@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -33,6 +34,17 @@ fun OnlineLoginScreen(
     onBack: () -> Unit,
     onDone: () -> Unit
 ) {
+    // Plain holder, not snapshot state: assigning it in the AndroidView
+    // factory must not trigger recomposition.
+    val webViewRef = remember { arrayOfNulls<WebView>(1) }
+    // System back steps back inside the multi-step Google sign-in
+    // (password, 2FA) instead of abandoning it to Home; only at the
+    // first page does it leave the login screen. Registered after the
+    // app-wide handler, so this one wins while login is open.
+    BackHandler {
+        val view = webViewRef[0]
+        if (view != null && view.canGoBack()) view.goBack() else onBack()
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -54,9 +66,10 @@ fun OnlineLoginScreen(
 
         AndroidView(
             modifier = Modifier.fillMaxSize(),
-            onRelease = { it.destroy() },
+            onRelease = { if (webViewRef[0] === it) webViewRef[0] = null; it.destroy() },
             factory = { context ->
                 WebView(context).apply {
+                    webViewRef[0] = this
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.userAgentString =
@@ -65,26 +78,50 @@ fun OnlineLoginScreen(
                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                     webViewClient = object : WebViewClient() {
                         private var finished = false
+
+                        private fun captureSession(url: String?) {
+                            val host = url?.let { android.net.Uri.parse(it).host }
+                            if (finished || host != "music.youtube.com") return
+                            val cookies = CookieManager.getInstance()
+                                .getCookie("https://music.youtube.com")
+                            // A substring match also passes an empty
+                            // SAPISID value; require a usable session.
+                            val session = cookies?.takeIf {
+                                com.example.online.YouTubeMusicClient
+                                    .hasUsableSession(it)
+                            } ?: return
+                            finished = true
+                            viewModel.saveOnlineSession(session)
+                            onDone()
+                        }
+
                         override fun onPageFinished(view: WebView?, url: String?) {
                             super.onPageFinished(view, url)
-                            val host = url?.let { android.net.Uri.parse(it).host }
-                            if (!finished && host == "music.youtube.com") {
-                                val cookies = CookieManager.getInstance()
-                                    .getCookie("https://music.youtube.com")
-                                if (!cookies.isNullOrBlank() &&
-                                    (cookies.contains("SAPISID=") || cookies.contains("__Secure-3PAPISID="))
-                                ) {
-                                    finished = true
-                                    viewModel.saveOnlineSession(cookies)
-                                    onDone()
-                                }
-                            }
+                            captureSession(url)
+                        }
+
+                        // The redirect chain can land on music.youtube.com
+                        // and move on (or stall) without a clean
+                        // onPageFinished for that URL; history updates
+                        // still see it, and the session cookie is set
+                        // by then.
+                        override fun doUpdateVisitedHistory(
+                            view: WebView?, url: String?, isReload: Boolean
+                        ) {
+                            super.doUpdateVisitedHistory(view, url, isReload)
+                            captureSession(url)
                         }
                     }
-                    loadUrl(
+                    // Start from a clean cookie jar: logout removes
+                    // cookies asynchronously, so opening login right
+                    // after logout could otherwise silently sign the
+                    // old account back in and capture its session.
+                    val loginUrl =
                         "https://accounts.google.com/ServiceLogin?service=youtube" +
                             "&continue=https://music.youtube.com"
-                    )
+                    CookieManager.getInstance().removeAllCookies {
+                        post { if (webViewRef[0] === this@apply) loadUrl(loginUrl) }
+                    }
                 }
             }
         )

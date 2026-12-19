@@ -156,7 +156,9 @@ object MusicScanner {
                     // Only scan existing audio files which end with supported extensions
                     if (path.isNotEmpty() && File(path).exists()) {
                         val ext = path.substringAfterLast(".").lowercase()
-                        if (ext in listOf("mp3", "flac", "m4a", "aac", "ogg", "wav", "opus")) {
+                        // "webm" included: online downloads can land as
+                        // webm/opus (itag 251) and must show in the library.
+                        if (ext in listOf("mp3", "flac", "m4a", "aac", "ogg", "wav", "opus", "webm")) {
                             tempSongs.add(
                                 Song(
                                     id = id,

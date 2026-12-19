@@ -50,6 +50,11 @@ internal object LyricsHttp {
                 client.newCall(request).execute().use { resp ->
                     if (resp.isSuccessful) resp.body?.string() else null
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // Swallowing this let a timed-out/cancelled provider start
+                // its next sequential request, defeating the 12s cap in
+                // LyricsSourceManager (up to ~4 x 15s per provider).
+                throw e
             } catch (e: Exception) {
                 null
             }
@@ -64,6 +69,11 @@ internal object LyricsHttp {
                 client.newCall(request).execute().use { resp ->
                     if (resp.isSuccessful) resp.body?.string() else null
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // Swallowing this let a timed-out/cancelled provider start
+                // its next sequential request, defeating the 12s cap in
+                // LyricsSourceManager (up to ~4 x 15s per provider).
+                throw e
             } catch (e: Exception) {
                 null
             }
@@ -98,10 +108,15 @@ internal fun textToLines(text: String): List<LyricLine> =
     when (val state = LyricsParser.parse(text)) {
         is LyricState.Synced -> state.lines
         is LyricState.Static -> state.text.lines()
-            .filter { it.isNotBlank() }
-            .map { LyricLine(0, it.trim()) }
+            .map { it.trim() }
+            // LRC metadata tags ([ti:...], [ar:...], [offset:...]) are not
+            // sung text; plain results carrying them showed them as lines.
+            .filter { it.isNotBlank() && !it.matches(LRC_METADATA_TAG) }
+            .map { LyricLine(0, it) }
         else -> emptyList()
     }
+
+private val LRC_METADATA_TAG = Regex("""\[[A-Za-z#][^:\]]*:.*]""")
 
 internal fun List<LyricLine>.hasWordTiming(): Boolean = any { it.words.isNotEmpty() }
 
@@ -112,6 +127,11 @@ internal class BetterLyricsVariantProvider : VariantLyricsProvider {
     override suspend fun fetch(song: Song): List<LyricsSourceResult> {
         val data = try {
             delegate.fetchLyrics(song)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // The delegate rethrows cancellation; swallowing it here let a
+            // cancelled/timed-out fetch report "no lyrics" as a normal
+            // result instead of aborting with the rest of the providers.
+            throw e
         } catch (e: Exception) {
             null
         } ?: return emptyList()
@@ -225,9 +245,19 @@ internal class BinimumProvider : VariantLyricsProvider {
 /** LRCLib (lrclib.net): exact get first, then search. Synced and plain. */
 internal class LrcLibProvider : VariantLyricsProvider {
     override suspend fun fetch(song: Song): List<LyricsSourceResult> {
-        val entry = fetchExact(song) ?: fetchSearch(song) ?: return emptyList()
+        // An exact hit without lyrics (instrumental, empty entry) must not
+        // block the search fallback.
+        val exact = fetchExact(song)?.takeIf { it.hasLyrics() }
+        val (entry, syncedTrusted) = if (exact != null) {
+            exact to true
+        } else {
+            fetchSearch(song) ?: return emptyList()
+        }
         val out = mutableListOf<LyricsSourceResult>()
-        entry.optString("syncedLyrics").takeIf { it.isNotBlank() }?.let { lrc ->
+        // Synced timing from a different version (live/remix, duration far
+        // off) is wrong for this song and would be cached as-is; its plain
+        // text is still usable.
+        entry.optString("syncedLyrics").takeIf { it.isNotBlank() && syncedTrusted }?.let { lrc ->
             val lines = textToLines(lrc)
             if (lines.any { it.text.isNotBlank() }) {
                 out.add(LyricsSourceResult(LyricsVariant.LRCLIB_SYNCED, lines))
@@ -258,7 +288,13 @@ internal class LrcLibProvider : VariantLyricsProvider {
         }
     }
 
-    private suspend fun fetchSearch(song: Song): JSONObject? {
+    /**
+     * Best search candidate plus whether its synced timing can be trusted
+     * for this song's duration. Candidates without any lyrics are skipped
+     * (previously the closest-duration one could be empty while another
+     * candidate had lyrics, yielding nothing).
+     */
+    private suspend fun fetchSearch(song: Song): Pair<JSONObject, Boolean>? {
         val url = "https://lrclib.net/api/search".toHttpUrl().newBuilder()
             .addQueryParameter("track_name", song.title)
             .addQueryParameter("artist_name", song.artist)
@@ -270,13 +306,39 @@ internal class LrcLibProvider : VariantLyricsProvider {
             null
         } ?: return null
         val candidates = (0 until results.length()).mapNotNull { results.optJSONObject(it) }
-            .filter { !it.optBoolean("instrumental") }
+            .filter { !it.optBoolean("instrumental") && it.hasLyrics() }
         if (candidates.isEmpty()) return null
         val durationSec = song.duration / 1000.0
-        return candidates.minByOrNull {
-            val d = it.optDouble("duration", Double.NaN)
-            if (durationSec > 0 && !d.isNaN()) kotlin.math.abs(d - durationSec) else Double.MAX_VALUE
+        fun durationDiff(entry: JSONObject): Double {
+            val d = entry.optDouble("duration", Double.NaN)
+            return if (durationSec > 0 && !d.isNaN()) kotlin.math.abs(d - durationSec)
+            else Double.MAX_VALUE
         }
+        if (durationSec <= 0) {
+            // No duration to judge versions by: prefer a synced result.
+            val pick = candidates.firstOrNull { it.optString("syncedLyrics").isNotBlank() }
+                ?: candidates.first()
+            return pick to true
+        }
+        val syncedOk = candidates.filter {
+            it.optString("syncedLyrics").isNotBlank() &&
+                durationDiff(it) <= SYNCED_DURATION_TOLERANCE_SEC
+        }
+        if (syncedOk.isNotEmpty()) {
+            return syncedOk.minByOrNull { durationDiff(it) }!! to true
+        }
+        // Only other versions left: take the closest plain text, and do
+        // not trust its synced timing. A synced-only far version is
+        // rejected outright instead of caching wrong-timing lyrics.
+        val plain = candidates.filter { it.optString("plainLyrics").isNotBlank() }
+        return plain.minByOrNull { durationDiff(it) }?.let { it to false }
+    }
+
+    private fun JSONObject.hasLyrics(): Boolean =
+        optString("syncedLyrics").isNotBlank() || optString("plainLyrics").isNotBlank()
+
+    private companion object {
+        const val SYNCED_DURATION_TOLERANCE_SEC = 5.0
     }
 }
 
@@ -303,8 +365,26 @@ internal class KuGouProvider : VariantLyricsProvider {
             null
         } ?: return emptyList()
 
-        for (i in 0 until minOf(candidates.length(), 3)) {
-            val candidate = candidates.optJSONObject(i) ?: continue
+        // Candidates carry their track duration (ms). A candidate far from
+        // this song's duration is another version whose timing is wrong
+        // here; previously the first parseable one won regardless and was
+        // cached. Closest duration first, far versions rejected.
+        val ordered = (0 until candidates.length()).mapNotNull { candidates.optJSONObject(it) }
+            .filter { candidate ->
+                val candidateDuration = candidate.optLong("duration", 0L)
+                song.duration <= 0 || candidateDuration <= 0 ||
+                    kotlin.math.abs(candidateDuration - song.duration) <= DURATION_TOLERANCE_MS
+            }
+            .sortedBy { candidate ->
+                val candidateDuration = candidate.optLong("duration", 0L)
+                if (song.duration > 0 && candidateDuration > 0) {
+                    kotlin.math.abs(candidateDuration - song.duration)
+                } else {
+                    Long.MAX_VALUE
+                }
+            }
+
+        for (candidate in ordered.take(3)) {
             val id = candidate.optLong("id", 0L)
             val accessKey = candidate.optString("accesskey")
             if (id == 0L || accessKey.isBlank()) continue
@@ -328,7 +408,7 @@ internal class KuGouProvider : VariantLyricsProvider {
             } catch (e: Exception) {
                 continue
             }
-            val lines = textToLines(lrc)
+            val lines = stripCreditLines(textToLines(lrc))
             if (lines.any { it.text.isNotBlank() }) {
                 return listOf(LyricsSourceResult(LyricsVariant.KUGOU_SYNCED, lines))
             }
@@ -336,8 +416,36 @@ internal class KuGouProvider : VariantLyricsProvider {
         return emptyList()
     }
 
+    /**
+     * KuGou LRC often opens/closes with credit lines (作词：…, 作曲：…,
+     * 编曲：…) timestamped like lyrics; they showed as sung lines.
+     * Only the first/last few lines are considered, and only when they
+     * carry an explicit credit keyword.
+     */
+    private fun stripCreditLines(lines: List<LyricLine>): List<LyricLine> {
+        var start = 0
+        var end = lines.size
+        val headLimit = minOf(5, lines.size)
+        for (i in 0 until headLimit) {
+            if (CREDIT_KEYWORDS.any { lines[i].text.contains(it) }) start = i + 1
+        }
+        val tailLimit = maxOf(start, lines.size - 5)
+        for (i in lines.lastIndex downTo tailLimit) {
+            if (CREDIT_KEYWORDS.any { lines[i].text.contains(it) }) end = i
+        }
+        return if (start == 0 && end == lines.size) lines else lines.subList(start, end)
+    }
+
     private fun normalize(text: String): String =
         text.replace(Regex("""\(.*?\)|（.*?）|「.*?」|『.*?』|<.*?>|《.*?》"""), "").trim()
+
+    private companion object {
+        const val DURATION_TOLERANCE_MS = 8_000L
+        val CREDIT_KEYWORDS = listOf(
+            "作词", "作曲", "编曲", "制作人", "演唱", "词：", "曲：", "词:", "曲:",
+            "Lyricist", "Composer", "Arranger", "Producer", "Written by"
+        )
+    }
 }
 
 /**

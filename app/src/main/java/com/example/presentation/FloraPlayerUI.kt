@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
@@ -110,7 +111,13 @@ private fun loadArtworkBytes(context: android.content.Context, song: Song): Byte
     if (!cover.isNullOrEmpty()) {
         try {
             return if (cover.startsWith("http")) {
-                java.net.URL(cover).openStream().use { it.readBytes() }
+                // Without timeouts a stalled cover download hangs forever
+                // and the player keeps the placeholder artwork.
+                val connection = java.net.URL(cover).openConnection().apply {
+                    connectTimeout = 10_000
+                    readTimeout = 10_000
+                }
+                connection.getInputStream().use { it.readBytes() }
             } else {
                 context.contentResolver.openInputStream(android.net.Uri.parse(cover))?.use { it.readBytes() }
             }
@@ -158,6 +165,11 @@ fun FullPlayerScreen(
 
     val song = currentSong!!
 
+    // While dragging, the slider follows the finger and the seek is only
+    // sent on release: seeking on every movement reopens the online
+    // stream dozens of times and fights the position updates.
+    var sliderDragRatio by remember(song.id) { mutableStateOf<Float?>(null) }
+
     val contextLocal = LocalContext.current
     var songArtBytes by remember(song.path, song.customCoverUri, song.dateModified) { mutableStateOf<ByteArray?>(null) }
     LaunchedEffect(song.path, song.customCoverUri, song.dateModified) {
@@ -165,7 +177,9 @@ fun FullPlayerScreen(
             loadArtworkBytes(contextLocal, song)
         }
     }
-    var artBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    // Keyed by song so the previous song's artwork never shows under the
+    // new title while the new cover loads.
+    var artBitmap by remember(song.path, song.customCoverUri) { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(songArtBytes) {
         if (songArtBytes != null) {
             artBitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
@@ -180,7 +194,7 @@ fun FullPlayerScreen(
         }
     }
     
-    var artDominantColor by remember { mutableStateOf<androidx.compose.ui.graphics.Color?>(null) }
+    var artDominantColor by remember(song.path, song.customCoverUri) { mutableStateOf<androidx.compose.ui.graphics.Color?>(null) }
     LaunchedEffect(artBitmap) {
         if (artBitmap != null) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
@@ -269,7 +283,32 @@ fun FullPlayerScreen(
             label = "playerUiAlpha"
         )
         Box(modifier = Modifier.fillMaxSize()) {
-            Box(modifier = Modifier.fillMaxSize().graphicsLayer { alpha = playerUiAlpha }) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = playerUiAlpha }
+                    // The lyrics overlay has transparent areas (loading /
+                    // no-lyrics states especially): without this, taps fall
+                    // through to the invisible slider and buttons below.
+                    .pointerInput(showLyricsView) {
+                        if (showLyricsView) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitPointerEvent(
+                                        androidx.compose.ui.input.pointer.PointerEventPass.Initial
+                                    ).changes.forEach { it.consume() }
+                                }
+                            }
+                        }
+                    }
+                    .then(
+                        if (showLyricsView) {
+                            Modifier.clearAndSetSemantics { }
+                        } else {
+                            Modifier
+                        }
+                    )
+            ) {
                 val configuration = LocalConfiguration.current
             val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -459,12 +498,15 @@ fun FullPlayerScreen(
                     ) {
                         val ratio = if (duration > 0) playbackPosition.toFloat() / duration.toFloat() else 0f
                         Slider(
-                            value = ratio.coerceIn(0f, 1f),
+                            value = (sliderDragRatio ?: ratio).coerceIn(0f, 1f),
                             onValueChange = { targetRatio ->
-                                if (duration > 0) {
-                                    val targetPos = (targetRatio * duration).toLong()
-                                    viewModel.playerController.seekTo(targetPos)
+                                if (duration > 0) sliderDragRatio = targetRatio
+                            },
+                            onValueChangeFinished = {
+                                sliderDragRatio?.let { targetRatio ->
+                                    viewModel.playerController.seekTo((targetRatio * duration).toLong())
                                 }
+                                sliderDragRatio = null
                             },
                             colors = SliderDefaults.colors(
                                 thumbColor = EmeraldLight,
@@ -527,7 +569,7 @@ fun FullPlayerScreen(
                                 .padding(horizontal = 4.dp),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(formatDuration(playbackPosition), color = TextSecondary, fontSize = 11.sp)
+                            Text(formatDuration(sliderDragRatio?.let { (it * duration).toLong() } ?: playbackPosition), color = TextSecondary, fontSize = 11.sp)
                             Text(formatDuration(duration), color = TextSecondary, fontSize = 11.sp)
                         }
 
@@ -659,6 +701,20 @@ fun FullPlayerScreen(
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = if (sleepTimerVal != null) EmeraldGreen else EmeraldLight
+                                )
+                            }
+
+                            Button(
+                                onClick = { showSpeedDialog = true },
+                                colors = ButtonDefaults.buttonColors(containerColor = CardSlate),
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.weight(1f).height(32.dp)
+                            ) {
+                                Text(
+                                    text = if (playbackSpeed % 1f == 0f) "${playbackSpeed.toInt()}.0x" else "${playbackSpeed}x",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (playbackSpeed != 1.0f) EmeraldGreen else EmeraldLight
                                 )
                             }
                         }
@@ -853,12 +909,15 @@ fun FullPlayerScreen(
                     // PREMIUM MINIMALIST PROGRESS SLIDER & TIMER
                     val ratio = if (duration > 0) playbackPosition.toFloat() / duration.toFloat() else 0f
                     Slider(
-                        value = ratio.coerceIn(0f, 1f),
+                        value = (sliderDragRatio ?: ratio).coerceIn(0f, 1f),
                         onValueChange = { targetRatio ->
-                            if (duration > 0) {
-                                val targetPos = (targetRatio * duration).toLong()
-                                viewModel.playerController.seekTo(targetPos)
+                            if (duration > 0) sliderDragRatio = targetRatio
+                        },
+                        onValueChangeFinished = {
+                            sliderDragRatio?.let { targetRatio ->
+                                viewModel.playerController.seekTo((targetRatio * duration).toLong())
                             }
+                            sliderDragRatio = null
                         },
                         colors = SliderDefaults.colors(
                             thumbColor = EmeraldLight,
@@ -922,7 +981,7 @@ fun FullPlayerScreen(
                             .padding(horizontal = 10.dp, vertical = 2.dp),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text(formatDuration(playbackPosition), color = TextSecondary, fontSize = 12.sp)
+                        Text(formatDuration(sliderDragRatio?.let { (it * duration).toLong() } ?: playbackPosition), color = TextSecondary, fontSize = 12.sp)
                         Text(formatDuration(duration), color = TextSecondary, fontSize = 12.sp)
                     }
 
@@ -1054,6 +1113,20 @@ fun FullPlayerScreen(
                                 color = if (sleepTimerVal != null) EmeraldGreen else EmeraldLight
                             )
                         }
+
+                        Button(
+                            onClick = { showSpeedDialog = true },
+                            colors = ButtonDefaults.buttonColors(containerColor = CardSlate),
+                            shape = RoundedCornerShape(20.dp),
+                            modifier = Modifier.weight(1f).height(38.dp)
+                        ) {
+                            Text(
+                                text = if (playbackSpeed % 1f == 0f) "${playbackSpeed.toInt()}.0x" else "${playbackSpeed}x",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (playbackSpeed != 1.0f) EmeraldGreen else EmeraldLight
+                            )
+                        }
                     }
                 }
             }
@@ -1097,8 +1170,8 @@ fun FullPlayerScreen(
         QueueDialog(
             queue = queue,
             currentSong = song,
-            onSongClick = { s -> 
-                viewModel.playerController.play(s, queue) 
+            onSongClick = { s ->
+                if (s.id != song.id) viewModel.playerController.play(s, queue)
                 showQueueDialog = false
             },
             onDismiss = { showQueueDialog = false }
@@ -1504,7 +1577,7 @@ fun SynchronizedLyricsLayout(
             parsedLyrics = if (data.synced) {
                 LyricState.Synced(data.lyrics)
             } else {
-                LyricState.Static(data.lyrics.firstOrNull()?.text ?: "")
+                LyricState.Static(data.lyrics.joinToString("\n") { it.text })
             }
         } else {
             parsedLyrics = LyricState.None
@@ -1512,12 +1585,12 @@ fun SynchronizedLyricsLayout(
     }
     
     var songArtBytes2 by remember(song.path, song.customCoverUri, song.dateModified) { mutableStateOf<ByteArray?>(null) }
-    LaunchedEffect(song.path, song.dateModified) {
+    LaunchedEffect(song.path, song.customCoverUri, song.dateModified) {
         songArtBytes2 = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             loadArtworkBytes(contextLocal, song)
         }
     }
-    var artBitmap2 by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var artBitmap2 by remember(song.path, song.customCoverUri) { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(songArtBytes2) {
         if (songArtBytes2 != null) {
             artBitmap2 = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
@@ -1527,7 +1600,7 @@ fun SynchronizedLyricsLayout(
             artBitmap2 = null
         }
     }
-    var artDominantColor by remember { mutableStateOf<androidx.compose.ui.graphics.Color?>(null) }
+    var artDominantColor by remember(song.path, song.customCoverUri) { mutableStateOf<androidx.compose.ui.graphics.Color?>(null) }
     LaunchedEffect(artBitmap2) {
         if (artBitmap2 != null) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {

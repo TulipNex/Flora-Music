@@ -224,10 +224,15 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
     // Unified system/physical Back button handler to ensure premium navigation flows
     val isDetailOpen = activePlaylistForDetail != null || activeAlbumName != null || activeArtistName != null || activeGenreName != null
     val isSubScreenOpen = currentScreen != FloraScreen.HOME
+    // An online collection page is a sub-page of HOME: system back
+    // must close it (popping to the previous collection), not exit.
+    val onlineCollection by viewModel.onlineCollection.collectAsState()
+    val isOnlineCollectionOpen = onlineCollection != null && currentScreen == FloraScreen.HOME
 
-    BackHandler(enabled = isDetailOpen || isSubScreenOpen || isFullPlayerVisible) {
+    BackHandler(enabled = isDetailOpen || isSubScreenOpen || isFullPlayerVisible || isOnlineCollectionOpen) {
         when {
             isFullPlayerVisible -> isFullPlayerVisible = false
+            isOnlineCollectionOpen -> viewModel.closeOnlineCollection()
             activePlaylistForDetail != null -> activePlaylistForDetail = null
             activeAlbumName != null -> activeAlbumName = null
             activeArtistName != null -> activeArtistName = null
@@ -244,6 +249,7 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
 
     val currentSong by viewModel.playerController.currentSong.collectAsState()
     val isPlaying by viewModel.playerController.isPlaying.collectAsState()
+    val isBuffering by viewModel.playerController.isBuffering.collectAsState()
     val onlineMode by viewModel.onlineMode.collectAsState()
     val playbackError by viewModel.playerController.playbackError.collectAsState()
 
@@ -277,6 +283,7 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
                             MiniPlayerBar(
                                 song = song,
                                 isPlaying = isPlaying,
+                                isBuffering = isBuffering,
                                 onPlayPauseClick = { viewModel.playerController.togglePlay() },
                                 onNextClick = { viewModel.playerController.next() },
                                 onBarClick = { isFullPlayerVisible = true },
@@ -415,7 +422,13 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
                             FloraScreen.ONLINE_LOGIN -> OnlineLoginScreen(
                                 viewModel = viewModel,
                                 onBack = { currentScreen = FloraScreen.SETTINGS },
-                                onDone = { currentScreen = FloraScreen.HOME }
+                                // Back to Settings when online mode is off:
+                                // dumping the user on the local Home hides
+                                // that login succeeded.
+                                onDone = {
+                                    currentScreen = if (onlineMode) FloraScreen.HOME
+                                        else FloraScreen.SETTINGS
+                                }
                             )
                             else -> Box(modifier = Modifier.fillMaxSize())
                         }
@@ -660,6 +673,7 @@ fun ScanningProgressState(progress: Int, total: Int) {
 fun MiniPlayerBar(
     song: Song,
     isPlaying: Boolean,
+    isBuffering: Boolean = false,
     onPlayPauseClick: () -> Unit,
     onNextClick: () -> Unit,
     onBarClick: () -> Unit,
@@ -755,12 +769,20 @@ fun MiniPlayerBar(
                     onClick = onPlayPauseClick,
                     modifier = Modifier.size(36.dp)
                 ) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = "Play/Pause",
-                        tint = Color.White,
-                        modifier = Modifier.size(24.dp)
-                    )
+                    if (isBuffering) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = "Play/Pause",
+                            tint = Color.White,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
 
                 IconButton(
@@ -3212,7 +3234,19 @@ fun AddToPlaylistDialog(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                if (playlists.isEmpty()) {
+                if (com.example.online.YouTubeMusicClient.isOnline(song)) {
+                    // Local playlists join against local song rows, so an
+                    // online song cannot be added; previously this still
+                    // showed a "berhasil ditambahkan" toast while adding
+                    // nothing.
+                    Text(
+                        "Lagu online belum bisa masuk playlist lokal. Unduh dulu lagunya, lalu tambahkan dari pustaka lokal.",
+                        color = TextSecondary,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else if (playlists.isEmpty()) {
                     Text(
                         "Belum ada playlist manual. Buat playlist baru terlebih dahulu melalu tab Playlist.",
                         color = TextSecondary,

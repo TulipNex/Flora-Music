@@ -59,6 +59,8 @@ class BetterLyricsProvider : LyricsProvider {
                     lyrics = lines
                 )
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
         }

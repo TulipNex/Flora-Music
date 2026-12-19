@@ -133,15 +133,20 @@ class MusicService : MediaLibraryService() {
             .setSessionActivity(sessionActivityPendingIntent)
             .build()
 
-        // Observe playback state and current song to automatically update rich notification
+        // Observe playback state and current song to automatically update rich notification.
+        // showPause follows play intent, not just audible playback: while
+        // buffering/resolving isPlaying is false, but the button must
+        // still offer Pause (tapping it pauses the pending playback).
         serviceScope.launch {
             combine(
                 app.playerController.currentSong,
-                app.playerController.isPlaying
-            ) { song, isPlaying ->
-                Pair(song, isPlaying)
-            }.collect { (song, isPlaying) ->
-                updateNotification(song, isPlaying)
+                app.playerController.isPlaying,
+                app.playerController.isBuffering,
+                app.playerController.playWhenReady
+            ) { song, isPlaying, isBuffering, playWhenReady ->
+                Pair(song, isPlaying || (isBuffering && playWhenReady))
+            }.collect { (song, showPause) ->
+                updateNotification(song, showPause)
             }
         }
     }
@@ -162,27 +167,36 @@ class MusicService : MediaLibraryService() {
                 val currentSong = app.playerController.currentSong.value
                 if (currentSong != null) {
                     val newFav = !currentSong.isFavorite
-                    val updated = currentSong.copy(isFavorite = newFav)
-                    app.playerController.updateCurrentSongReference(updated)
-                    serviceScope.launch {
-                        if (com.example.online.YouTubeMusicClient.isOnline(currentSong)) {
-                            val prefs = getSharedPreferences("flora_prefs", MODE_PRIVATE)
-                            val favorites = (prefs.getStringSet("online_favorites", emptySet())
-                                ?: emptySet()).toMutableSet()
-                            val videoId = com.example.online.YouTubeMusicClient.videoIdOf(currentSong)
-                            if (newFav) favorites.add(videoId) else favorites.remove(videoId)
-                            prefs.edit().putStringSet("online_favorites", favorites).apply()
-                        } else {
+                    app.playerController.updateFavoriteReference(currentSong.id, newFav)
+                    if (com.example.online.YouTubeMusicClient.isOnline(currentSong)) {
+                        // Synchronous read-modify-write on the main thread,
+                        // like the ViewModel toggle, so rapid taps in the
+                        // notification and the player cannot lose each
+                        // other's update.
+                        val prefs = getSharedPreferences("flora_prefs", MODE_PRIVATE)
+                        val favorites = (prefs.getStringSet("online_favorites", emptySet())
+                            ?: emptySet()).toMutableSet()
+                        val videoId = com.example.online.YouTubeMusicClient.videoIdOf(currentSong)
+                        if (newFav) favorites.add(videoId) else favorites.remove(videoId)
+                        prefs.edit().putStringSet("online_favorites", favorites).apply()
+                    } else {
+                        serviceScope.launch {
                             app.repository.setSongFavorite(currentSong.id, newFav)
                         }
-                        updateNotification(updated, app.playerController.isPlaying.value)
                     }
+                    // Refresh from the live current song, not the
+                    // snapshot: the track may have changed meanwhile.
+                    updateNotification(
+                        app.playerController.currentSong.value,
+                        showPauseNow(app)
+                    )
                 }
             }
             ACTION_STOP -> {
-                if (app.playerController.isPlaying.value) {
-                    app.playerController.togglePlay()
-                }
+                // Unconditional: a buffering/resolving song has
+                // isPlaying=false, and toggling only when playing let
+                // it start (and restart this service) after Stop.
+                app.playerController.stopPlayback()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -190,21 +204,24 @@ class MusicService : MediaLibraryService() {
         }
 
         val currentSong = app.playerController.currentSong.value
-        val isPlaying = app.playerController.isPlaying.value
-        updateNotification(currentSong, isPlaying)
+        updateNotification(currentSong, showPauseNow(app))
 
         return super.onStartCommand(intent, flags, startId)
     }
 
-    private fun updateNotification(song: Song?, isPlaying: Boolean) {
+    private fun showPauseNow(app: FloraApplication): Boolean =
+        app.playerController.isPlaying.value ||
+            (app.playerController.isBuffering.value && app.playerController.playWhenReady.value)
+
+    private fun updateNotification(song: Song?, showPause: Boolean) {
         try {
-            val notification = buildMediaNotification(song, isPlaying)
+            val notification = buildMediaNotification(song, showPause)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-            if (!isPlaying) {
+            if (!showPause) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     stopForeground(STOP_FOREGROUND_DETACH)
                 } else {
@@ -217,7 +234,7 @@ class MusicService : MediaLibraryService() {
         }
     }
 
-    private fun buildMediaNotification(song: Song?, isPlaying: Boolean): Notification {
+    private fun buildMediaNotification(song: Song?, showPause: Boolean): Notification {
         createNotificationChannel()
 
         val title = song?.title ?: "Flora Music"
@@ -261,16 +278,19 @@ class MusicService : MediaLibraryService() {
             .setSubText(album.ifEmpty { null })
             .setLargeIcon(artworkBitmap)
             .setContentIntent(contentIntent)
+            // Swiping the paused notification away stops the service
+            // instead of leaving it running with no controls.
+            .setDeleteIntent(stopIntent)
             .setStyle(mediaStyle)
             .setColorized(true)
-            .setOngoing(isPlaying)
+            .setOngoing(showPause)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .addAction(favIcon, favTitle, favIntent)
             .addAction(com.example.R.drawable.ic_skip_previous, "Previous", prevIntent)
             .addAction(
-                if (isPlaying) com.example.R.drawable.ic_pause else com.example.R.drawable.ic_play_arrow,
-                if (isPlaying) "Pause" else "Play",
+                if (showPause) com.example.R.drawable.ic_pause else com.example.R.drawable.ic_play_arrow,
+                if (showPause) "Pause" else "Play",
                 playPauseIntent
             )
             .addAction(com.example.R.drawable.ic_skip_next, "Next", nextIntent)
@@ -279,38 +299,65 @@ class MusicService : MediaLibraryService() {
         return builder.build()
     }
 
-    private val artworkCache = mutableMapOf<String, Bitmap>()
+    // Bounded, thread-safe artwork cache. Previously only online covers
+    // were cached (in an unsynchronized, unbounded map), every
+    // notification update spawned another download thread for the same
+    // cover with no timeout, and local covers were re-decoded from disk
+    // on the main thread on every play/pause toggle.
+    private val artworkCache = java.util.Collections.synchronizedMap(
+        mutableMapOf<String, Bitmap>()
+    )
+    private val artworkInFlight = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    private fun artworkKey(song: Song): String =
+        "${song.path}|${song.customCoverUri}|${song.dateModified}"
 
     private fun loadArtworkBitmap(song: Song?): Bitmap? {
         if (song == null) return null
+        val key = artworkKey(song)
+        artworkCache[key]?.let { return it }
+        if (!artworkInFlight.add(key)) return null
+        Thread {
+            try {
+                val bitmap = fetchArtworkBitmap(song)
+                if (bitmap != null) {
+                    synchronized(artworkCache) {
+                        if (artworkCache.size >= 12) artworkCache.clear()
+                        artworkCache[key] = bitmap
+                    }
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        val app = application as com.example.FloraApplication
+                        // Only refresh if this song is still current;
+                        // otherwise the next update picks it from cache.
+                        val current = app.playerController.currentSong.value
+                        if (current != null && artworkKey(current) == key) {
+                            updateNotification(current, showPauseNow(app))
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                // keep placeholder artwork
+            } finally {
+                artworkInFlight.remove(key)
+            }
+        }.start()
+        return null
+    }
+
+    private fun fetchArtworkBitmap(song: Song): Bitmap? {
         return try {
             if (!song.customCoverUri.isNullOrEmpty()) {
                 if (song.customCoverUri.startsWith("http")) {
-                    // Online cover URL; cached per song path. Fetched off
-                    // the main thread, then the notification is refreshed.
-                    val cached = artworkCache[song.path]
-                    if (cached != null) return cached
-                    val coverUrl = song.customCoverUri
-                    val key = song.path
-                    Thread {
-                        try {
-                            val bytes = java.net.URL(coverUrl).openStream().use { it.readBytes() }
-                            val bitmap = decodeSampledBitmap(bytes)
-                            if (bitmap != null) {
-                                artworkCache[key] = bitmap
-                                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                    val app = application as com.example.FloraApplication
-                                    updateNotification(
-                                        app.playerController.currentSong.value,
-                                        app.playerController.isPlaying.value
-                                    )
-                                }
-                            }
-                        } catch (e: Exception) {
-                            // keep placeholder artwork
-                        }
-                    }.start()
-                    null
+                    val connection = java.net.URL(song.customCoverUri)
+                        .openConnection() as java.net.HttpURLConnection
+                    connection.connectTimeout = 10_000
+                    connection.readTimeout = 10_000
+                    try {
+                        val bytes = connection.inputStream.use { it.readBytes() }
+                        decodeSampledBitmap(bytes)
+                    } finally {
+                        connection.disconnect()
+                    }
                 } else {
                     val uri = Uri.parse(song.customCoverUri)
                     contentResolver.openInputStream(uri)?.use { stream ->
@@ -323,9 +370,7 @@ class MusicService : MediaLibraryService() {
                     decodeSampledBitmap(cachedFile.absolutePath)
                 } else {
                     val bytes = MusicScanner.getArtworkBytes(song.path)
-                    if (bytes != null) {
-                        decodeSampledBitmap(bytes)
-                    } else null
+                    if (bytes != null) decodeSampledBitmap(bytes) else null
                 }
             }
         } catch (e: Exception) {
@@ -466,8 +511,11 @@ class MusicService : MediaLibraryService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val app = application as? FloraApplication
-        val isPlaying = app?.playerController?.isPlaying?.value == true
-        if (!isPlaying) {
+        // Buffering/resolving counts as active: isPlaying is false
+        // then, and stopping here killed the service mid-song (the
+        // resolve then restarted it, or playback lost its controls).
+        val active = app != null && showPauseNow(app)
+        if (!active) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }

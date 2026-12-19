@@ -176,6 +176,9 @@ class MusicRepository(
     }
 
     suspend fun deletePlaylist(playlistId: Long) {
+        // No FK cascade on playlist_songs: without this the membership
+        // rows stay orphaned in the database forever.
+        playlistDao.deletePlaylistSongs(playlistId)
         playlistDao.deletePlaylist(playlistId)
     }
 

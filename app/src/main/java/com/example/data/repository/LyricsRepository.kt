@@ -13,6 +13,8 @@ import com.example.lyrics.LyricState
 import com.example.lyrics.LyricsParser
 import com.example.lyrics.sources.LyricsSourceManager
 import com.example.lyrics.sources.LyricsSourceResult
+import com.example.lyrics.sources.LyricsSyncKind
+import com.example.lyrics.sources.LyricsVariant
 import com.example.utils.ManualLyricsStore
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
@@ -49,8 +51,13 @@ class LyricsRepository(
             return@withContext lyricsFromSong(song)
         }
         val cached = try { lyricsDao.getLyricsByTrackId(song.id) } catch (e: Exception) { null }
-        if (cached != null) return@withContext cached.toDomainModel(moshi)
-        val results = getLyricsSources(song)
+            ?.toDomainModel(moshi)
+            ?.takeIf { it.lyrics.any { line -> line.text.isNotBlank() } }
+        if (cached != null && !cacheNeedsRefetch(song, cached)) {
+            return@withContext cached
+        }
+        val online = isInternetAvailable(context)
+        val results = if (online) sourceManager.fetch(song) else emptyList()
         val chosen = sourceManager.choose(results, sourceManager.songKey(song))?.toLyricsData()
         if (chosen != null) {
             try {
@@ -58,8 +65,42 @@ class LyricsRepository(
             } catch (e: Exception) {
                 // ignore caching failure
             }
+            return@withContext chosen
         }
-        chosen
+        // Refetch found nothing (offline, providers down): keep the cache
+        // instead of dropping lyrics that were already showing. When the
+        // refetch really ran online, stamp the cache so the plain-cache
+        // upgrade retry stays once a day instead of re-asking every
+        // provider on every play while they keep failing.
+        if (cached != null && online) {
+            try {
+                lyricsDao.insertLyrics(
+                    LyricsEntity.fromDomainModel(
+                        moshi, song.id, song,
+                        cached.copy(downloadedAt = System.currentTimeMillis())
+                    )
+                )
+            } catch (e: Exception) {
+                // ignore caching failure
+            }
+        }
+        cached
+    }
+
+    /**
+     * Cached lyrics must not outlive the listener's choices or a transient
+     * provider outage: refetch when the cached variant is now disabled or
+     * no longer matches the song's pin, and retry plain-only caches daily
+     * in case a synced variant has appeared (or was merely unreachable
+     * when plain was cached).
+     */
+    private fun cacheNeedsRefetch(song: Song, cached: LyricsData): Boolean {
+        val variant = LyricsVariant.fromName(cached.sourceType)
+        if (variant != null && !sourceManager.isEnabled(variant)) return true
+        val pin = sourceManager.pinnedVariant(sourceManager.songKey(song))
+        if (pin != null && pin.key != cached.sourceType) return true
+        return variant?.syncKind == LyricsSyncKind.PLAIN &&
+            System.currentTimeMillis() - cached.downloadedAt > PLAIN_CACHE_RETRY_MS
     }
 
     suspend fun getLyrics(song: Song): LyricsData? = withContext(Dispatchers.IO) {
@@ -71,8 +112,11 @@ class LyricsRepository(
 
             // STEP 1 & 2: Check local database cache first
             val cachedEntity = try { lyricsDao.getLyricsByTrackId(song.id) } catch (e: Exception) { null }
-            if (cachedEntity != null) {
-                return@withContext cachedEntity.toDomainModel(moshi)
+            // An empty/corrupt cached row is a miss, not "no lyrics forever".
+            val cachedData = cachedEntity?.toDomainModel(moshi)
+                ?.takeIf { it.lyrics.any { line -> line.text.isNotBlank() } }
+            if (cachedData != null) {
+                return@withContext cachedData
             }
 
             // STEP 3: If not in cache, check internet connection
@@ -91,6 +135,8 @@ class LyricsRepository(
                             }
                             return@withContext fetchedData
                         }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         // Provider failed, try next
                     }
@@ -99,6 +145,8 @@ class LyricsRepository(
 
             // STEP 4 & 5: If offline or provider failed/returned null, fallback to embedded lyrics
             return@withContext lyricsFromSong(song)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             android.util.Log.e("LyricsRepository", "Error getting lyrics for ${song.title}", e)
         }
@@ -144,5 +192,9 @@ class LyricsRepository(
         } catch (e: Exception) {
             false
         }
+    }
+
+    private companion object {
+        const val PLAIN_CACHE_RETRY_MS = 24L * 60 * 60 * 1000
     }
 }

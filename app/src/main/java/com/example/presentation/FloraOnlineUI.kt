@@ -51,7 +51,7 @@ fun OnlineHomeScreen(
     val cards by viewModel.onlineCards.collectAsState()
     val shelves by viewModel.onlineShelves.collectAsState()
     val searching by viewModel.onlineSearching.collectAsState()
-    val loading by viewModel.onlineLoading.collectAsState()
+    val loading by viewModel.onlineHomeLoading.collectAsState()
     val error by viewModel.onlineError.collectAsState()
     val collection by viewModel.onlineCollection.collectAsState()
     val currentSong by viewModel.playerController.currentSong.collectAsState()
@@ -115,8 +115,13 @@ fun OnlineHomeScreen(
             ),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = {
-                searched = true
-                viewModel.searchOnline(query)
+                if (query.isBlank()) {
+                    searched = false
+                    viewModel.searchOnline("")
+                } else {
+                    searched = true
+                    viewModel.searchOnline(query)
+                }
             })
         )
 
@@ -125,7 +130,10 @@ fun OnlineHomeScreen(
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = EmeraldGreen)
                 }
-            searched && error != null && results.isEmpty() ->
+            // _onlineError is shared (home/download messages land there
+            // too): it must not hide album/artist/playlist cards when
+            // the song side of the search came back empty.
+            searched && error != null && results.isEmpty() && cards.isEmpty() ->
                 Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                     Text(error ?: "", color = TextSecondary, fontSize = 15.sp)
                 }
@@ -201,7 +209,8 @@ fun OnlineHomeScreen(
 private fun openCard(viewModel: MusicViewModel, card: OnlineCard) {
     when {
         card.browseId != null -> viewModel.openOnlineCollection(card.browseId)
-        card.playlistId != null -> viewModel.openOnlineCollection("VL${card.playlistId}")
+        card.playlistId != null ->
+            viewModel.openOnlineCollection("VL${card.playlistId.removePrefix("VL")}")
         card.videoId != null -> viewModel.playOnlineRadio(
             Song(
                 id = com.example.online.YouTubeMusicClient.stableId(card.videoId),
@@ -261,6 +270,7 @@ private fun OnlineCardItem(card: OnlineCard, onClick: () -> Unit) {
 private fun OnlineCollectionScreen(viewModel: MusicViewModel, onBack: () -> Unit) {
     val collection by viewModel.onlineCollection.collectAsState()
     val loading by viewModel.onlineLoading.collectAsState()
+    val error by viewModel.onlineError.collectAsState()
     val currentSong by viewModel.playerController.currentSong.collectAsState()
     val col = collection ?: return
 
@@ -295,6 +305,16 @@ private fun OnlineCollectionScreen(viewModel: MusicViewModel, onBack: () -> Unit
         if (loading && col.songs.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = EmeraldGreen)
+            }
+            return
+        }
+
+        if (!loading && col.songs.isEmpty() && col.shelves.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                Text(
+                    error ?: "Tidak ada lagu di halaman ini.",
+                    color = TextSecondary, fontSize = 15.sp
+                )
             }
             return
         }

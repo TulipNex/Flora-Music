@@ -54,15 +54,53 @@ object YouTubeMusicClient {
     @Volatile
     var sessionCookies: String? = null
 
-    fun cookieHeader(): String? = sessionCookies?.takeIf { it.isNotBlank() }
+    /** A session is only usable with a non-empty SAPISID value; anything
+     *  else (blank value, truncated or stale cookie string) must fall
+     *  back to anonymous requests instead of replacing them with a
+     *  broken Cookie header. */
+    fun hasUsableSession(cookies: String?): Boolean = sapisidOf(cookies) != null
+
+    private fun sapisidOf(cookies: String?): String? {
+        if (cookies.isNullOrBlank()) return null
+        val parts = cookies.split(";").map { it.trim() }
+        // Prefer __Secure-3PAPISID, but an empty one must not shadow a
+        // valid SAPISID (hashing an empty value always fails auth).
+        return listOf("__Secure-3PAPISID=", "SAPISID=").firstNotNullOfOrNull { prefix ->
+            parts.firstOrNull { it.startsWith(prefix) }
+                ?.substringAfter("=")?.takeIf { it.isNotBlank() }
+        }
+    }
+
+    fun cookieHeader(): String? = sessionCookies?.takeIf { hasUsableSession(it) }
+
+    /** Cookie + authorization from one snapshot of the session. Reading
+     *  them separately lets a login/logout landing between the two reads
+     *  pair one account's cookies with another's SAPISIDHASH, which the
+     *  server rejects. */
+    data class SessionHeaders(val cookie: String?, val authorization: String?)
+
+    fun sessionHeaders(): SessionHeaders {
+        val cookies = sessionCookies?.takeIf { hasUsableSession(it) }
+        return SessionHeaders(cookies, cookies?.let { authorizationHeader(it) })
+    }
+
+    /** Called (on a background thread) with the exact cookie string a
+     *  request used when the server answers 401: that session is dead
+     *  (expired/revoked), and keeping it makes every signed-in request
+     *  fail while the UI still shows "logged in". 403 is not treated as
+     *  expiry; it is also used for bot/rate-limit refusals. */
+    @Volatile
+    var onSessionUnauthorized: ((String) -> Unit)? = null
+
+    fun notifyIfUnauthorized(code: Int, usedCookie: String?) {
+        if (code == 401 && usedCookie != null) onSessionUnauthorized?.invoke(usedCookie)
+    }
 
     /** SAPISIDHASH authorization for signed-in InnerTube requests. */
-    fun authorizationHeader(): String? {
-        val cookies = sessionCookies ?: return null
-        val parts = cookies.split(";").map { it.trim() }
-        val sapisid = (parts.firstOrNull { it.startsWith("__Secure-3PAPISID=") }
-            ?: parts.firstOrNull { it.startsWith("SAPISID=") })
-            ?.substringAfter("=") ?: return null
+    fun authorizationHeader(): String? = sessionCookies?.let { authorizationHeader(it) }
+
+    private fun authorizationHeader(cookies: String): String? {
+        val sapisid = sapisidOf(cookies) ?: return null
         val timestamp = System.currentTimeMillis() / 1000
         val hash = java.security.MessageDigest.getInstance("SHA-1")
             .digest("$timestamp $sapisid https://music.youtube.com".toByteArray())
@@ -94,12 +132,22 @@ object YouTubeMusicClient {
             .url(SEARCH_URL)
             .header("User-Agent", "Mozilla/5.0")
             .header("Origin", "https://music.youtube.com")
-            .header("Cookie", cookieHeader() ?: "SOCS=CAISAiAD")
             .post(body.toString().toRequestBody(jsonType))
-        authorizationHeader()?.let { builder.header("Authorization", it) }
+        val session = sessionHeaders()
+        builder.header("Cookie", session.cookie ?: "SOCS=CAISAiAD")
+        session.authorization?.let {
+            builder.header("Authorization", it)
+            // Same auth-user header the browse requests send; search
+            // previously omitted it, so signed-in search could be
+            // treated as a different (or no) account than home.
+            builder.header("X-Goog-AuthUser", "0")
+        }
         val request = builder.build()
         val text = http.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("Pencarian gagal (HTTP ${resp.code})")
+            if (!resp.isSuccessful) {
+                notifyIfUnauthorized(resp.code, session.cookie)
+                throw IllegalStateException("Pencarian gagal (HTTP ${resp.code})")
+            }
             resp.body?.string() ?: throw IllegalStateException("Respons kosong")
         }
         parseSearchResults(JSONObject(text))

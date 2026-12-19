@@ -1,6 +1,7 @@
 package com.example.online
 
 import com.example.domain.model.Song
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -58,14 +59,25 @@ object YouTubeMusicBrowse {
     suspend fun searchAll(query: String): Pair<List<Song>, List<OnlineCard>> =
         coroutineScope {
             // Parallel, and one side failing does not lose the other.
+            // Cancellation is never swallowed, and if both sides fail the
+            // error surfaces instead of a misleading "no results".
             val songsDeferred = async(Dispatchers.IO) {
-                runCatching { YouTubeMusicClient.searchSongs(query) }.getOrDefault(emptyList())
+                runCatching { YouTubeMusicClient.searchSongs(query) }
+                    .onFailure { if (it is CancellationException) throw it }
             }
             val cardsDeferred = async(Dispatchers.IO) {
                 runCatching {
                     val root = post("search", JSONObject().put("query", query))
                     val cards = mutableListOf<OnlineCard>()
-                    collect(root, "musicTwoRowItemRenderer") { parseCard(it)?.let(cards::add) }
+                    // Songs already have their own list below; a song
+                    // card here would duplicate them under the
+                    // "Album, artis & playlist" heading (and start a
+                    // radio instead of playing the queue).
+                    collect(root, "musicTwoRowItemRenderer") {
+                        parseCard(it)?.takeIf { c ->
+                            c.browseId != null || c.playlistId != null
+                        }?.let(cards::add)
+                    }
                     collect(root, "musicResponsiveListItemRenderer") { item ->
                         parseCardFromListItem(item)?.let { card ->
                             if (card.browseId != null || card.playlistId != null) cards.add(card)
@@ -75,15 +87,15 @@ object YouTubeMusicBrowse {
                         (it.browseId ?: it.playlistId ?: it.title)
                             .removePrefix("VL")
                     }
-                }.getOrDefault(emptyList())
+                }.onFailure { if (it is CancellationException) throw it }
             }
-            val songs = songsDeferred.await()
-            val cards = cardsDeferred.await()
-            if (songs.isEmpty() && cards.isEmpty()) {
-                // Both failed or genuinely no results: surface via empty
-                // results; the caller shows the "no results" message.
+            val songsResult = songsDeferred.await()
+            val cardsResult = cardsDeferred.await()
+            if (songsResult.isFailure && cardsResult.isFailure) {
+                throw songsResult.exceptionOrNull()
+                    ?: IllegalStateException("Pencarian gagal")
             }
-            songs to cards
+            songsResult.getOrDefault(emptyList()) to cardsResult.getOrDefault(emptyList())
         }
 
     /** Album (MPRE…), artist (UC…) or playlist (VL…/PL…) page. */
@@ -102,9 +114,25 @@ object YouTubeMusicBrowse {
         val seen = mutableSetOf<String>()
         // Prefer the main track shelf so artist pages do not mix in
         // items from other shelves; fall back to the whole page.
-        val mainShelf = findFirst(root, "musicShelfRenderer")
+        // Playlist pages keep their tracks in a playlist shelf, and
+        // may also carry a plain shelf of suggestions: picking the
+        // plain shelf there would list suggestions, not the playlist.
+        val isPlaylist = browseId.startsWith("VL") || browseId.startsWith("PL")
+        val mainShelf = if (isPlaylist) {
+            findFirst(root, "musicPlaylistShelfRenderer")
+                ?: findFirst(root, "musicShelfRenderer")
+        } else {
+            findFirst(root, "musicShelfRenderer")
+                ?: findFirst(root, "musicPlaylistShelfRenderer")
+        }
+        // The page title is only a sensible default for its own kind:
+        // album title as album, artist name as artist. Using it as the
+        // album everywhere labelled artist/playlist tracks with the
+        // page name.
+        val defaultArtist = if (browseId.startsWith("UC")) title else ""
+        val defaultAlbum = if (browseId.startsWith("MPRE")) title else ""
         collect(mainShelf ?: root, "musicResponsiveListItemRenderer") { item ->
-            YouTubeMusicClient.parseListItem(item, defaultArtist = "", defaultAlbum = title)
+            YouTubeMusicClient.parseListItem(item, defaultArtist, defaultAlbum)
                 ?.let { if (seen.add(YouTubeMusicClient.videoIdOf(it))) songs.add(it) }
         }
         OnlineCollection(title, subtitle, thumb, songs, parseShelves(root))
@@ -216,14 +244,17 @@ object YouTubeMusicBrowse {
             .header("User-Agent", "Mozilla/5.0")
             .header("Origin", "https://music.youtube.com")
             .post(body.toString().toRequestBody(jsonType))
-        val cookie = YouTubeMusicClient.cookieHeader()
-        builder.header("Cookie", cookie ?: "SOCS=CAISAiAD")
-        YouTubeMusicClient.authorizationHeader()?.let {
+        val session = YouTubeMusicClient.sessionHeaders()
+        builder.header("Cookie", session.cookie ?: "SOCS=CAISAiAD")
+        session.authorization?.let {
             builder.header("Authorization", it)
             builder.header("X-Goog-AuthUser", "0")
         }
         val text = http.newCall(builder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("Permintaan gagal (HTTP ${resp.code})")
+            if (!resp.isSuccessful) {
+                YouTubeMusicClient.notifyIfUnauthorized(resp.code, session.cookie)
+                throw IllegalStateException("Permintaan gagal (HTTP ${resp.code})")
+            }
             resp.body?.string() ?: throw IllegalStateException("Respons kosong")
         }
         return JSONObject(text)

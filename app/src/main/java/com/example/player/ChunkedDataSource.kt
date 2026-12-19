@@ -42,9 +42,14 @@ class ChunkedDataSource(
         streamEnded = false
         lastCutoffPosition = -1L
         if (dataSpec.length == 0L) return 0L
-        // An empty first chunk is a failed stream, not a finished
-        // song: surface it so playback recovery can retry.
-        if (!openNextChunk()) throw EOFException("Stream kosong")
+        if (!openNextChunk()) {
+            // Opening at/past the end (seek to the very end) is an
+            // empty range, not an error. An empty stream from the
+            // start is a failed stream: surface it so playback
+            // recovery can retry instead of ending the song.
+            if (dataSpec.position > 0) return 0L
+            throw EOFException("Stream kosong")
+        }
         return dataSpec.length
     }
 
@@ -121,7 +126,8 @@ class ChunkedDataSource(
             // (403 expired URL, connection reset, ...) must surface
             // as an error so playback recovery re-resolves the URL
             // instead of silently skipping to the next song.
-            if (bytesRead > 0 && e is HttpDataSource.InvalidResponseCodeException &&
+            if ((bytesRead > 0 || dataSpec.position > 0) &&
+                e is HttpDataSource.InvalidResponseCodeException &&
                 e.responseCode == 416
             ) return false
             throw e

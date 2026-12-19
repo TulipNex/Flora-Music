@@ -3,8 +3,16 @@ package com.example.lyrics
 import java.util.regex.Pattern
 
 object LyricsParser {
-    // Regex to match timestamp patterns like [00:12.34] or [01:02:03] or [00:12]
-    private val TIMESTAMP_PATTERN: Pattern = Pattern.compile("\\[(\\d{2,}):(\\d{2})(?:[.:](\\d{2,3}))?\\]")
+    // Regex to match timestamp patterns like [00:12.34], [0:12.3],
+    // [00:12], or [1:02:03] (optional hours). One-digit minutes/fractions
+    // and hour forms occur in real LRC files and previously made those
+    // lines (or the whole file) unparseable.
+    private val TIMESTAMP_PATTERN: Pattern =
+        Pattern.compile("\\[(?:(\\d{1,3}):)?(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]")
+
+    // Enhanced-LRC word timestamps embedded in the line text, e.g.
+    // "[00:12.00]<00:12.00>word <00:12.50>word"; they are timing, not text.
+    private val WORD_TIMESTAMP_PATTERN = Regex("""<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>""")
 
     fun parse(lyricsText: String?): LyricState {
         if (lyricsText.isNullOrBlank()) return LyricState.None
@@ -51,25 +59,33 @@ object LyricsParser {
             var lastMatchEnd = 0
 
             while (matcher.find()) {
-                val minStr = matcher.group(1) ?: "0"
-                val secStr = matcher.group(2) ?: "0"
-                val msStr = matcher.group(3) ?: "0"
+                val hours = matcher.group(1)?.toLongOrNull() ?: 0L
+                val minStr = matcher.group(2) ?: "0"
+                val secStr = matcher.group(3) ?: "0"
+                val msStr = matcher.group(4) ?: "0"
 
                 val minutes = minStr.toLongOrNull() ?: 0L
                 val seconds = secStr.toLongOrNull() ?: 0L
                 
-                // If ms is 2 digits (centisecond, common in LRC), multiply by 10. If 3 digits, do nothing.
+                // Fraction digits scale by length: 1 = tenths, 2 =
+                // centiseconds (common in LRC), 3 = milliseconds.
                 val msVal = msStr.toLongOrNull() ?: 0L
-                val ms = if (msStr.length == 2) msVal * 10L else msVal
+                val ms = when (msStr.length) {
+                    1 -> msVal * 100L
+                    2 -> msVal * 10L
+                    else -> msVal
+                }
 
-                val totalMs = (minutes * 60 + seconds) * 1000L + ms
+                val totalMs = ((hours * 60 + minutes) * 60 + seconds) * 1000L + ms
                 timestamps.add(totalMs)
                 lastMatchEnd = matcher.end()
             }
 
             if (timestamps.isNotEmpty()) {
                 hasTimestamp = true
-                var lyricText = trimmed.substring(lastMatchEnd).trim()
+                var lyricText = trimmed.substring(lastMatchEnd)
+                    .replace(WORD_TIMESTAMP_PATTERN, "")
+                    .trim()
                 
                 var currentBg = false
                 if (lyricText.contains("{bg}")) {
