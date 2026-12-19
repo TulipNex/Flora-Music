@@ -1112,7 +1112,23 @@ class MusicViewModel(
                 if (token == onlineRadioToken && radio.size > 1 &&
                     playerController.currentSong.value?.path == song.path
                 ) {
-                    val queue = listOf(marked) + radio.filter { it.id != song.id }
+                    // The radio list's own entry for this song carries
+                    // the metadata a home/search card lacked (duration
+                    // 0, artist parsed from the card subtitle): merge
+                    // it in instead of discarding it, and re-read the
+                    // favorite flag in case it was toggled meanwhile.
+                    val self = radio.firstOrNull { it.id == song.id }
+                    val head = marked.copy(
+                        artist = if (marked.artist.isBlank() ||
+                            marked.artist == "Unknown"
+                        ) self?.artist ?: marked.artist else marked.artist,
+                        album = marked.album.ifBlank { self?.album ?: "" },
+                        duration = if (marked.duration > 0) marked.duration
+                            else self?.duration ?: 0L,
+                        customCoverUri = marked.customCoverUri ?: self?.customCoverUri,
+                        isFavorite = isOnlineFavorite(song)
+                    )
+                    val queue = listOf(head) + radio.filter { it.id != song.id }
                         .map { it.copy(isFavorite = isOnlineFavorite(it)) }
                     playerController.extendOnlineQueue(queue)
                 }

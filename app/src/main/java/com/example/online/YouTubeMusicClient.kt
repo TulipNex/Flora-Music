@@ -347,6 +347,25 @@ object YouTubeMusicClient {
             }
         }
 
+        // Album/playlist rows carry the duration in fixedColumns, not
+        // in the subtitle runs: without this every collection song
+        // had duration 0 (no duration in the list, lyrics matching and
+        // the player starting from 0:00/0:00).
+        if (durationMs == 0L) {
+            val fixedRuns = item.optJSONArray("fixedColumns")
+                ?.optJSONObject(0)
+                ?.optJSONObject("musicResponsiveListItemFixedColumnRenderer")
+                ?.optJSONObject("text")?.optJSONArray("runs")
+            if (fixedRuns != null) {
+                val text = (0 until fixedRuns.length())
+                    .mapNotNull { fixedRuns.optJSONObject(it)?.optString("text") }
+                    .joinToString("").trim()
+                if (text.matches(Regex("""\d+:\d{2}(:\d{2})?"""))) {
+                    durationMs = parseDuration(text)
+                }
+            }
+        }
+
         val thumbnails = item.optJSONObject("thumbnail")
             ?.optJSONObject("musicThumbnailRenderer")
             ?.optJSONObject("thumbnail")

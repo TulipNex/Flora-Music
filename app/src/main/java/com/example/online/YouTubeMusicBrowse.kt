@@ -74,8 +74,14 @@ object YouTubeMusicBrowse {
                     // "Album, artis & playlist" heading (and start a
                     // radio instead of playing the queue).
                     collect(root, "musicTwoRowItemRenderer") {
+                        // A song card can carry a radio playlistId
+                        // (RD…) next to its videoId: keeping it here
+                        // put the song under "Album, artis & playlist"
+                        // and tapping it opened the radio playlist as
+                        // a collection page instead of playing it.
                         parseCard(it)?.takeIf { c ->
-                            c.browseId != null || c.playlistId != null
+                            c.browseId != null ||
+                                (c.playlistId != null && c.videoId == null)
                         }?.let(cards::add)
                     }
                     collect(root, "musicResponsiveListItemRenderer") { item ->

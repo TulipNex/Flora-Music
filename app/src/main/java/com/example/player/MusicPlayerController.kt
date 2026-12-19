@@ -370,7 +370,14 @@ class MusicPlayerController(
         val currentId = _currentSong.value?.id
         _queue.value = queue
         val index = queue.indexOfFirst { it.id == currentId }
-        if (index >= 0) _currentIndex.value = index
+        if (index >= 0) {
+            _currentIndex.value = index
+            // Adopt the queue's copy of the current song: the radio
+            // merge may have filled in duration/artist the card the
+            // user tapped did not carry.
+            _currentSong.value = queue[index]
+            if (_duration.value <= 0L) _duration.value = queue[index].duration
+        }
     }
 
     private fun playOnlineAt(index: Int, resumeAtMs: Long = 0L, isRecovery: Boolean = false) {

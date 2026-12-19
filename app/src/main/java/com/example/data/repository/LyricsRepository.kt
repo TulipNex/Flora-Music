@@ -84,7 +84,9 @@ class LyricsRepository(
                 // ignore caching failure
             }
         }
-        cached
+        // Parity with the local flow: embedded lyrics still beat showing
+        // nothing when every provider is down/offline and no cache exists.
+        cached ?: lyricsFromSong(song)
     }
 
     /**
@@ -186,9 +188,11 @@ class LyricsRepository(
             val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
             val network = connectivityManager.activeNetwork ?: return false
             val activeNetwork = connectivityManager.getNetworkCapabilities(network) ?: return false
-            activeNetwork.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            activeNetwork.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
-            activeNetwork.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            // Capability, not a transport whitelist: a VPN (or other
+            // transport) active network reports TRANSPORT_VPN and was
+            // treated as offline, so lyrics never fetched while the
+            // stream itself played fine.
+            activeNetwork.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         } catch (e: Exception) {
             false
         }

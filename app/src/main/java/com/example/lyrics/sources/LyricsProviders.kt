@@ -9,15 +9,19 @@ import com.example.lyrics.LyricWord
 import com.example.lyrics.LyricsParser
 import com.example.lyrics.TTMLParser
 import com.example.online.YouTubeMusicClient
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 /**
  * Lyrics providers for online mode, written from the public protocols of
@@ -41,42 +45,53 @@ internal object LyricsHttp {
 
     private const val UA = "Flora-Music (Android)"
 
-    suspend fun get(url: String, headers: Map<String, String> = emptyMap()): String? =
-        withContext(Dispatchers.IO) {
-            try {
-                val request = Request.Builder().url(url).header("User-Agent", UA).apply {
-                    headers.forEach { (k, v) -> header(k, v) }
-                }.build()
-                client.newCall(request).execute().use { resp ->
-                    if (resp.isSuccessful) resp.body?.string() else null
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                // Swallowing this let a timed-out/cancelled provider start
-                // its next sequential request, defeating the 12s cap in
-                // LyricsSourceManager (up to ~4 x 15s per provider).
-                throw e
-            } catch (e: Exception) {
-                null
-            }
+    suspend fun get(url: String, headers: Map<String, String> = emptyMap()): String? {
+        val request = try {
+            Request.Builder().url(url).header("User-Agent", UA).apply {
+                headers.forEach { (k, v) -> header(k, v) }
+            }.build()
+        } catch (e: Exception) {
+            return null
         }
+        return execute(request)
+    }
 
-    suspend fun postJson(url: String, body: JSONObject, headers: Map<String, String> = emptyMap()): String? =
-        withContext(Dispatchers.IO) {
-            try {
-                val request = Request.Builder().url(url).header("User-Agent", UA).apply {
-                    headers.forEach { (k, v) -> header(k, v) }
-                }.post(body.toString().toRequestBody("application/json".toMediaType())).build()
-                client.newCall(request).execute().use { resp ->
-                    if (resp.isSuccessful) resp.body?.string() else null
+    suspend fun postJson(url: String, body: JSONObject, headers: Map<String, String> = emptyMap()): String? {
+        val request = try {
+            Request.Builder().url(url).header("User-Agent", UA).apply {
+                headers.forEach { (k, v) -> header(k, v) }
+            }.post(body.toString().toRequestBody("application/json".toMediaType())).build()
+        } catch (e: Exception) {
+            return null
+        }
+        return execute(request)
+    }
+
+    /**
+     * Cancellable enqueue, not blocking execute(): a blocked socket read
+     * ignores coroutine cancellation, so the 12s cap in
+     * LyricsSourceManager (and a song change cancelling the fetch) did
+     * nothing until connect+read timeouts (~27s) ran out, holding up
+     * every other provider's already-arrived lyrics behind awaitAll.
+     */
+    private suspend fun execute(request: Request): String? =
+        suspendCancellableCoroutine { cont ->
+            val call = client.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resume(null)
                 }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                // Swallowing this let a timed-out/cancelled provider start
-                // its next sequential request, defeating the 12s cap in
-                // LyricsSourceManager (up to ~4 x 15s per provider).
-                throw e
-            } catch (e: Exception) {
-                null
-            }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val body = try {
+                        response.use { if (it.isSuccessful) it.body?.string() else null }
+                    } catch (e: Exception) {
+                        null
+                    }
+                    if (cont.isActive) cont.resume(body)
+                }
+            })
         }
 }
 
@@ -88,10 +103,16 @@ internal fun ttmlToLines(ttml: String): List<LyricLine> {
     fun add(line: TTMLParser.ParsedLine) {
         lines.add(
             LyricLine(
-                timestampMs = (line.startTime * 1000).toLong(),
+                // A negative lyricOffset can push early lines before 0;
+                // negative timestamps break active-line/seek math.
+                timestampMs = (line.startTime * 1000).toLong().coerceAtLeast(0),
                 text = line.text,
                 words = line.words.map {
-                    LyricWord(it.text, (it.startTime * 1000).toLong(), (it.endTime * 1000).toLong())
+                    LyricWord(
+                        it.text,
+                        (it.startTime * 1000).toLong().coerceAtLeast(0),
+                        (it.endTime * 1000).toLong().coerceAtLeast(0)
+                    )
                 },
                 isBackground = line.isBackground,
                 agent = line.agent
@@ -217,6 +238,16 @@ internal class BinimumProvider : VariantLyricsProvider {
 
         val matches = (0 until results.length()).mapNotNull { results.optJSONObject(it) }
             .filter { it.optString("lyricsUrl").startsWith("https://") }
+            // A match far from this song's duration is another version
+            // (live/remix) whose timing is wrong here. Sorting alone let
+            // a word-timed wrong version beat the correct-duration match
+            // and get cached at rich priority; reject far versions like
+            // the LRCLib/KuGou providers do.
+            .filter {
+                val d = it.optDouble("duration", Double.NaN)
+                song.duration <= 0 || d.isNaN() ||
+                    kotlin.math.abs(d - song.duration / 1000.0) <= DURATION_TOLERANCE_SEC
+            }
             .sortedWith(
                 compareByDescending<JSONObject> {
                     it.optString("timing_type") in setOf("word", "syllable")
@@ -239,6 +270,10 @@ internal class BinimumProvider : VariantLyricsProvider {
             return listOf(LyricsSourceResult(variant, lines))
         }
         return emptyList()
+    }
+
+    private companion object {
+        const val DURATION_TOLERANCE_SEC = 8.0
     }
 }
 

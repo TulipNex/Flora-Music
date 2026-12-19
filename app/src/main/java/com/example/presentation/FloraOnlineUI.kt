@@ -58,7 +58,19 @@ fun OnlineHomeScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var searched by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) { viewModel.loadOnlineHome() }
+    LaunchedEffect(Unit) {
+        viewModel.loadOnlineHome()
+        // query/searched survive process death (rememberSaveable) but
+        // the ViewModel results do not: without this the restored
+        // screen showed an empty "Lagu" list forever. A finished
+        // empty/failed search always leaves an error message, so it
+        // is not re-run.
+        if (searched && query.isNotBlank() && results.isEmpty() &&
+            cards.isEmpty() && !searching && error == null
+        ) {
+            viewModel.searchOnline(query)
+        }
+    }
 
     if (collection != null) {
         OnlineCollectionScreen(
@@ -209,20 +221,25 @@ fun OnlineHomeScreen(
 private fun openCard(viewModel: MusicViewModel, card: OnlineCard) {
     when {
         card.browseId != null -> viewModel.openOnlineCollection(card.browseId)
+        // A song card's playlistId is its radio playlist (RD…), not a
+        // collection to open; a real playlist card has no videoId or
+        // a PL…/OLAK… playlistId.
+        card.videoId != null &&
+            (card.playlistId == null || card.playlistId.startsWith("RD")) ->
+            viewModel.playOnlineRadio(
+                Song(
+                    id = com.example.online.YouTubeMusicClient.stableId(card.videoId),
+                    title = card.title,
+                    artist = card.subtitle.substringBefore("•").trim().ifBlank { "Unknown" },
+                    album = "",
+                    path = "ytm://${card.videoId}",
+                    duration = 0L,
+                    size = 0L,
+                    customCoverUri = card.thumbnail
+                )
+            )
         card.playlistId != null ->
             viewModel.openOnlineCollection("VL${card.playlistId.removePrefix("VL")}")
-        card.videoId != null -> viewModel.playOnlineRadio(
-            Song(
-                id = com.example.online.YouTubeMusicClient.stableId(card.videoId),
-                title = card.title,
-                artist = card.subtitle.substringBefore("•").trim().ifBlank { "Unknown" },
-                album = "",
-                path = "ytm://${card.videoId}",
-                duration = 0L,
-                size = 0L,
-                customCoverUri = card.thumbnail
-            )
-        )
     }
 }
 
