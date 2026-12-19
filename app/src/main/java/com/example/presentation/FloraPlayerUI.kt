@@ -1197,7 +1197,7 @@ fun FullScreenLyricsView(
             val database = com.example.database.MusicDatabase.getDatabase(contextLocal)
             val repo = com.example.data.repository.LyricsRepository(contextLocal, database.lyricsDao())
             parsedLyrics = LyricState.Loading
-            val data = repo.getLyrics(song)
+            val data = if (com.example.online.YouTubeMusicClient.isOnline(song)) repo.getLyricsChosen(song) else repo.getLyrics(song)
             if (data != null && data.lyrics.isNotEmpty()) {
                 parsedLyrics = if (data.synced) {
                     LyricState.Synced(data.lyrics)
@@ -1469,7 +1469,7 @@ fun SynchronizedLyricsLayout(
         val database = com.example.database.MusicDatabase.getDatabase(contextLocal)
         val repo = com.example.data.repository.LyricsRepository(contextLocal, database.lyricsDao())
         parsedLyrics = LyricState.Loading
-        val data = repo.getLyrics(song)
+        val data = if (com.example.online.YouTubeMusicClient.isOnline(song)) repo.getLyricsChosen(song) else repo.getLyrics(song)
         if (data != null) {
             parsedLyrics = if (data.synced) {
                 LyricState.Synced(data.lyrics)

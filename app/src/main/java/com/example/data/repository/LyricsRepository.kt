@@ -11,6 +11,8 @@ import com.example.domain.provider.BetterLyricsProvider
 import com.example.domain.provider.LyricsProvider
 import com.example.lyrics.LyricState
 import com.example.lyrics.LyricsParser
+import com.example.lyrics.sources.LyricsSourceManager
+import com.example.lyrics.sources.LyricsSourceResult
 import com.example.utils.ManualLyricsStore
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
@@ -27,6 +29,23 @@ class LyricsRepository(
     private val providers: List<LyricsProvider> = listOf(
         BetterLyricsProvider()
     )
+
+    /** Multi-source lyrics (online mode): variant priority, pins, order. */
+    val sourceManager: LyricsSourceManager by lazy { LyricsSourceManager(context) }
+
+    /**
+     * Every usable lyrics variant for [song], highest priority first.
+     * The existing [getLyrics] flow is unchanged; the source picker UI
+     * will consume this list.
+     */
+    suspend fun getLyricsSources(song: Song): List<LyricsSourceResult> =
+        if (isInternetAvailable(context)) sourceManager.fetch(song) else emptyList()
+
+    /** The chosen variant (pin or top priority) as regular [LyricsData]. */
+    suspend fun getLyricsChosen(song: Song): LyricsData? {
+        val results = getLyricsSources(song)
+        return sourceManager.choose(results, sourceManager.songKey(song))?.toLyricsData()
+    }
 
     suspend fun getLyrics(song: Song): LyricsData? = withContext(Dispatchers.IO) {
         try {

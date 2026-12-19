@@ -89,6 +89,19 @@ class MusicViewModel(
     private val _isGridView = MutableStateFlow(true)
     val isGridView: StateFlow<Boolean> = _isGridView.asStateFlow()
 
+    // App mode: false = offline (local library), true = online (YouTube Music).
+    private val _onlineMode = MutableStateFlow(false)
+    val onlineMode: StateFlow<Boolean> = _onlineMode.asStateFlow()
+
+    private val _onlineResults = MutableStateFlow<List<Song>>(emptyList())
+    val onlineResults: StateFlow<List<Song>> = _onlineResults.asStateFlow()
+
+    private val _onlineSearching = MutableStateFlow(false)
+    val onlineSearching: StateFlow<Boolean> = _onlineSearching.asStateFlow()
+
+    private val _onlineError = MutableStateFlow<String?>(null)
+    val onlineError: StateFlow<String?> = _onlineError.asStateFlow()
+
     private val _lyricsAlignment = MutableStateFlow("CENTER")
     val lyricsAlignment: StateFlow<String> = _lyricsAlignment.asStateFlow()
     
@@ -160,6 +173,8 @@ class MusicViewModel(
         _blacklistedFolders.value = set
 
         _isGridView.value = prefs.getBoolean("is_grid_view", true)
+        _onlineMode.value = prefs.getBoolean("online_mode", false)
+        restoreOnlineSession()
         _lyricsAlignment.value = prefs.getString("lyrics_alignment", "CENTER") ?: "CENTER"
         _lyricsActivePosition.value = prefs.getString("lyrics_active_position", "CENTER") ?: "CENTER"
         _lyricsActiveFontSize.value = prefs.getFloat("lyrics_active_font_size", 24f)
@@ -847,6 +862,171 @@ class MusicViewModel(
     // Playback control wrappers
     fun playSong(song: Song, queue: List<Song>) {
         playerController.play(song, queue)
+    }
+
+    fun setOnlineMode(enabled: Boolean) {
+        _onlineMode.value = enabled
+        getApplication<Application>()
+            .getSharedPreferences("flora_prefs", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("online_mode", enabled)
+            .apply()
+    }
+
+    private var onlineSearchJob: kotlinx.coroutines.Job? = null
+
+    fun searchOnline(query: String) {
+        val q = query.trim()
+        if (q.isEmpty()) return
+        onlineSearchJob?.cancel()
+        onlineSearchJob = viewModelScope.launch {
+            _onlineSearching.value = true
+            _onlineError.value = null
+            try {
+                val (songs, cards) = com.example.online.YouTubeMusicBrowse.searchAll(q)
+                _onlineResults.value = songs
+                _onlineCards.value = cards
+                if (_onlineResults.value.isEmpty()) {
+                    _onlineError.value = "Tidak ada hasil untuk \"$q\""
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _onlineError.value = e.message ?: "Pencarian gagal. Periksa koneksi internet."
+            } finally {
+                _onlineSearching.value = false
+            }
+        }
+    }
+
+    fun playOnlineSong(song: Song, queue: List<Song>) {
+        playerController.playOnline(song, queue)
+    }
+
+    // --- Online stage 2: home shelves, collections, radio ---
+
+    private val _onlineShelves = MutableStateFlow<List<com.example.online.OnlineShelf>>(emptyList())
+    val onlineShelves: StateFlow<List<com.example.online.OnlineShelf>> = _onlineShelves.asStateFlow()
+
+    private val _onlineCards = MutableStateFlow<List<com.example.online.OnlineCard>>(emptyList())
+    val onlineCards: StateFlow<List<com.example.online.OnlineCard>> = _onlineCards.asStateFlow()
+
+    private val _onlineCollection = MutableStateFlow<com.example.online.OnlineCollection?>(null)
+    val onlineCollection: StateFlow<com.example.online.OnlineCollection?> = _onlineCollection.asStateFlow()
+
+    private val _onlineLoading = MutableStateFlow(false)
+    val onlineLoading: StateFlow<Boolean> = _onlineLoading.asStateFlow()
+
+    private var onlineHomeLoaded = false
+
+    fun loadOnlineHome(force: Boolean = false) {
+        if (onlineHomeLoaded && !force) return
+        onlineHomeLoaded = true
+        viewModelScope.launch {
+            _onlineLoading.value = true
+            try {
+                _onlineShelves.value = com.example.online.YouTubeMusicBrowse.home()
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _onlineError.value = e.message ?: "Gagal memuat beranda online"
+            } finally {
+                _onlineLoading.value = false
+            }
+        }
+    }
+
+    fun openOnlineCollection(browseId: String) {
+        viewModelScope.launch {
+            _onlineLoading.value = true
+            _onlineCollection.value = null
+            try {
+                _onlineCollection.value = com.example.online.YouTubeMusicBrowse.collection(browseId)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _onlineError.value = e.message ?: "Gagal membuka halaman"
+            } finally {
+                _onlineLoading.value = false
+            }
+        }
+    }
+
+    fun closeOnlineCollection() {
+        _onlineCollection.value = null
+    }
+
+    /** Plays a song and continues with its YouTube Music radio queue. */
+    fun playOnlineRadio(song: Song) {
+        playerController.playOnline(song, listOf(song))
+        viewModelScope.launch {
+            try {
+                val radio = com.example.online.YouTubeMusicBrowse.radio(
+                    com.example.online.YouTubeMusicClient.videoIdOf(song)
+                )
+                if (radio.size > 1) {
+                    val queue = listOf(song) + radio.filter { it.id != song.id }
+                    playerController.extendOnlineQueue(queue)
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                // Radio is best-effort; the song itself already plays.
+            }
+        }
+    }
+
+    // --- Online stage 4: Google login session + downloads ---
+
+    private val _onlineLoggedIn = MutableStateFlow(false)
+    val onlineLoggedIn: StateFlow<Boolean> = _onlineLoggedIn.asStateFlow()
+
+    private val _downloadingIds = MutableStateFlow<Set<Long>>(emptySet())
+    val downloadingIds: StateFlow<Set<Long>> = _downloadingIds.asStateFlow()
+
+    fun restoreOnlineSession() {
+        val prefs = getApplication<Application>()
+            .getSharedPreferences("flora_prefs", android.content.Context.MODE_PRIVATE)
+        val cookies = prefs.getString("ytm_cookies", null)
+        if (!cookies.isNullOrBlank()) {
+            com.example.online.YouTubeMusicClient.sessionCookies = cookies
+            _onlineLoggedIn.value = true
+        }
+    }
+
+    fun saveOnlineSession(cookies: String) {
+        com.example.online.YouTubeMusicClient.sessionCookies = cookies
+        _onlineLoggedIn.value = true
+        onlineHomeLoaded = false
+        getApplication<Application>()
+            .getSharedPreferences("flora_prefs", android.content.Context.MODE_PRIVATE)
+            .edit().putString("ytm_cookies", cookies).apply()
+    }
+
+    fun logoutOnline() {
+        com.example.online.YouTubeMusicClient.sessionCookies = null
+        _onlineLoggedIn.value = false
+        onlineHomeLoaded = false
+        getApplication<Application>()
+            .getSharedPreferences("flora_prefs", android.content.Context.MODE_PRIVATE)
+            .edit().remove("ytm_cookies").apply()
+    }
+
+    /** Downloads an online song into the local library folder. */
+    fun downloadOnlineSong(song: Song) {
+        if (_downloadingIds.value.contains(song.id)) return
+        _downloadingIds.value = _downloadingIds.value + song.id
+        viewModelScope.launch {
+            try {
+                val file = com.example.online.OnlineDownloader.download(
+                    getApplication<Application>(), song
+                )
+                android.media.MediaScannerConnection.scanFile(
+                    getApplication<Application>(), arrayOf(file.absolutePath), null, null
+                )
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _onlineError.value = "Unduhan gagal: ${e.message}"
+            } finally {
+                _downloadingIds.value = _downloadingIds.value - song.id
+            }
+        }
     }
 
     // Playlist operations

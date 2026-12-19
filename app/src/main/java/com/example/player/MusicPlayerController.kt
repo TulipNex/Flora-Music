@@ -108,11 +108,24 @@ class MusicPlayerController(
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 super.onMediaItemTransition(mediaItem, reason)
-                
+
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && _sleepTimerExpiredAndWaiting) {
                     exoPlayer.pause()
                     _sleepTimerExpiredAndWaiting = false
                     _sleepTimerWaitUntilFinished = false
+                    return
+                }
+
+                // Online queue: only the current item is loaded in ExoPlayer,
+                // so an automatic end means "resolve and play the next song".
+                if (onlineMode && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                    val nextIndex = _currentIndex.value + 1
+                    when {
+                        _repeatMode.value == Player.REPEAT_MODE_ONE -> playOnlineAt(_currentIndex.value)
+                        nextIndex in _queue.value.indices -> playOnlineAt(nextIndex)
+                        _repeatMode.value == Player.REPEAT_MODE_ALL && _queue.value.isNotEmpty() -> playOnlineAt(0)
+                        else -> _isPlaying.value = false
+                    }
                     return
                 }
 
@@ -145,9 +158,78 @@ class MusicPlayerController(
         _currentSong.value = playQueue.getOrNull(startIndex)
     }
 
+    // Online playback: stream URLs are resolved lazily, one song at a time,
+    // because they expire and resolving a whole queue upfront is wasteful.
+    private var onlineMode = false
+    private var onlineResolveJob: Job? = null
+
+    fun playOnline(song: Song, playQueue: List<Song>) {
+        val songIndex = playQueue.indexOfFirst { it.id == song.id }
+        if (songIndex == -1) return
+        onlineMode = true
+        _queue.value = playQueue
+        playOnlineAt(songIndex)
+    }
+
+    /** Replaces the online queue (e.g. with a radio queue) without
+     *  interrupting the song that is already playing. */
+    fun extendOnlineQueue(queue: List<Song>) {
+        if (!onlineMode || queue.isEmpty()) return
+        val currentId = _currentSong.value?.id
+        _queue.value = queue
+        val index = queue.indexOfFirst { it.id == currentId }
+        if (index >= 0) _currentIndex.value = index
+    }
+
+    private fun playOnlineAt(index: Int) {
+        val song = _queue.value.getOrNull(index) ?: return
+        _currentIndex.value = index
+        _currentSong.value = song
+        _playbackPosition.value = 0L
+        _duration.value = song.duration
+        onlineResolveJob?.cancel()
+        onlineResolveJob = scope.launch {
+            try {
+                val url = com.example.online.YouTubeMusicClient.streamUrl(
+                    com.example.online.YouTubeMusicClient.videoIdOf(song)
+                )
+                if (_currentSong.value?.id != song.id) return@launch
+                val metadata = androidx.media3.common.MediaMetadata.Builder()
+                    .setTitle(song.title)
+                    .setArtist(song.artist)
+                    .setAlbumTitle(song.album)
+                    .setIsPlayable(true)
+                    .apply {
+                        song.customCoverUri?.takeIf { it.startsWith("http") }
+                            ?.let { setArtworkUri(Uri.parse(it)) }
+                    }
+                    .build()
+                exoPlayer.setMediaItem(
+                    MediaItem.Builder()
+                        .setMediaId(song.id.toString())
+                        .setUri(Uri.parse(url))
+                        .setMediaMetadata(metadata)
+                        .build()
+                )
+                exoPlayer.prepare()
+                exoPlayer.play()
+                exoPlayer.shuffleModeEnabled = false
+                exoPlayer.repeatMode = Player.REPEAT_MODE_OFF
+                exoPlayer.setPlaybackSpeed(_playbackSpeed.value)
+                startPlaybackService()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.e(tag, "Online stream failed for ${song.title}", e)
+                _isPlaying.value = false
+            }
+        }
+    }
+
     fun play(song: Song, playQueue: List<Song>) {
         val songIndex = playQueue.indexOfFirst { it.id == song.id }
         if (songIndex == -1) return
+        onlineMode = false
+        onlineResolveJob?.cancel()
 
         _queue.value = playQueue
         _currentIndex.value = songIndex
@@ -213,7 +295,7 @@ class MusicPlayerController(
             val song = _currentSong.value
             val q = _queue.value
             if (exoPlayer.mediaItemCount == 0 && song != null && q.isNotEmpty()) {
-                play(song, q)
+                if (onlineMode) playOnline(song, q) else play(song, q)
                 return
             }
             if (exoPlayer.playbackState == Player.STATE_IDLE) {
@@ -225,6 +307,12 @@ class MusicPlayerController(
     }
 
     fun next() {
+        if (onlineMode) {
+            val nextIndex = _currentIndex.value + 1
+            if (nextIndex in _queue.value.indices) playOnlineAt(nextIndex)
+            else if (_repeatMode.value == Player.REPEAT_MODE_ALL && _queue.value.isNotEmpty()) playOnlineAt(0)
+            return
+        }
         if (exoPlayer.hasNextMediaItem()) {
             exoPlayer.seekToNextMediaItem()
         } else if (_repeatMode.value == Player.REPEAT_MODE_ALL && _queue.value.isNotEmpty()) {
@@ -233,6 +321,15 @@ class MusicPlayerController(
     }
 
     fun previous() {
+        if (onlineMode) {
+            if (exoPlayer.currentPosition > 3000) {
+                exoPlayer.seekTo(0L)
+            } else {
+                val prevIndex = _currentIndex.value - 1
+                if (prevIndex in _queue.value.indices) playOnlineAt(prevIndex) else exoPlayer.seekTo(0L)
+            }
+            return
+        }
         if (exoPlayer.hasPreviousMediaItem()) {
             exoPlayer.seekToPreviousMediaItem()
         } else {

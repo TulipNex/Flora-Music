@@ -1,0 +1,398 @@
+package com.example.presentation
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Radio
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import com.example.domain.model.Song
+import com.example.online.OnlineCard
+import com.example.ui.theme.DarkBackground
+import com.example.ui.theme.EmeraldGreen
+import com.example.ui.theme.TextSecondary
+
+/**
+ * Online mode home: YouTube Music shelves when idle, mixed search results
+ * (songs + album/artist/playlist cards) after searching, and collection
+ * pages for albums, artists and playlists.
+ */
+@Composable
+fun OnlineHomeScreen(
+    viewModel: MusicViewModel,
+    onSettingsClick: () -> Unit
+) {
+    val results by viewModel.onlineResults.collectAsState()
+    val cards by viewModel.onlineCards.collectAsState()
+    val shelves by viewModel.onlineShelves.collectAsState()
+    val searching by viewModel.onlineSearching.collectAsState()
+    val loading by viewModel.onlineLoading.collectAsState()
+    val error by viewModel.onlineError.collectAsState()
+    val collection by viewModel.onlineCollection.collectAsState()
+    val currentSong by viewModel.playerController.currentSong.collectAsState()
+    var query by rememberSaveable { mutableStateOf("") }
+    var searched by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) { viewModel.loadOnlineHome() }
+
+    if (collection != null) {
+        OnlineCollectionScreen(
+            viewModel = viewModel,
+            onBack = { viewModel.closeOnlineCollection() }
+        )
+        return
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(DarkBackground)
+            .statusBarsPadding()
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Flora Online", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                Text("YouTube Music", fontSize = 13.sp, color = TextSecondary)
+            }
+            IconButton(onClick = onSettingsClick) {
+                Icon(Icons.Default.Settings, contentDescription = "Pengaturan", tint = Color.White)
+            }
+        }
+
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            placeholder = { Text("Cari lagu, artis, atau album", color = TextSecondary) },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TextSecondary) },
+            singleLine = true,
+            shape = RoundedCornerShape(28.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+                focusedBorderColor = EmeraldGreen,
+                unfocusedBorderColor = TextSecondary.copy(alpha = 0.4f),
+                cursorColor = EmeraldGreen
+            ),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = {
+                searched = true
+                viewModel.searchOnline(query)
+            })
+        )
+
+        when {
+            searching || (loading && shelves.isEmpty() && !searched) ->
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = EmeraldGreen)
+                }
+            searched && error != null && results.isEmpty() ->
+                Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                    Text(error ?: "", color = TextSecondary, fontSize = 15.sp)
+                }
+            searched -> LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 82.dp)
+            ) {
+                if (cards.isNotEmpty()) {
+                    item {
+                        Text(
+                            "Album, artis & playlist",
+                            color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                            modifier = Modifier.padding(start = 16.dp, top = 8.dp, bottom = 8.dp)
+                        )
+                        LazyRow(contentPadding = PaddingValues(horizontal = 12.dp)) {
+                            items(cards) { card ->
+                                OnlineCardItem(card) { openCard(viewModel, card) }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                    }
+                }
+                item {
+                    Text(
+                        "Lagu",
+                        color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                        modifier = Modifier.padding(start = 16.dp, top = 8.dp, bottom = 4.dp)
+                    )
+                }
+                items(results, key = { it.id }) { song ->
+                    OnlineSongRow(
+                        viewModel = viewModel,
+                        song = song,
+                        isCurrent = currentSong?.id == song.id,
+                        onClick = { viewModel.playOnlineSong(song, results) }
+                    )
+                }
+            }
+            else -> LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 82.dp)
+            ) {
+                if (shelves.isEmpty()) {
+                    item {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().padding(24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                error ?: "Cari lagu untuk mulai memutar dari YouTube Music.",
+                                color = TextSecondary, fontSize = 15.sp
+                            )
+                        }
+                    }
+                }
+                items(shelves) { shelf ->
+                    Text(
+                        shelf.title,
+                        color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                        modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 8.dp)
+                    )
+                    LazyRow(contentPadding = PaddingValues(horizontal = 12.dp)) {
+                        items(shelf.cards) { card ->
+                            OnlineCardItem(card) { openCard(viewModel, card) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun openCard(viewModel: MusicViewModel, card: OnlineCard) {
+    when {
+        card.browseId != null -> viewModel.openOnlineCollection(card.browseId)
+        card.playlistId != null -> viewModel.openOnlineCollection("VL${card.playlistId}")
+        card.videoId != null -> viewModel.playOnlineRadio(
+            Song(
+                id = -card.videoId.hashCode().toLong().let { if (it == 0L) -1L else it },
+                title = card.title,
+                artist = card.subtitle.substringBefore("•").trim().ifBlank { "Unknown" },
+                album = "",
+                path = "ytm://${card.videoId}",
+                duration = 0L,
+                size = 0L,
+                customCoverUri = card.thumbnail
+            )
+        )
+    }
+}
+
+@Composable
+private fun OnlineCardItem(card: OnlineCard, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .width(140.dp)
+            .clickable { onClick() }
+            .padding(horizontal = 4.dp)
+    ) {
+        if (!card.thumbnail.isNullOrBlank()) {
+            AsyncImage(
+                model = card.thumbnail,
+                contentDescription = null,
+                modifier = Modifier.size(132.dp).clip(RoundedCornerShape(12.dp)),
+                contentScale = ContentScale.Crop
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(132.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(TextSecondary.copy(alpha = 0.2f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.MusicNote, contentDescription = null, tint = TextSecondary)
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            card.title, color = Color.White, fontSize = 14.sp,
+            maxLines = 2, overflow = TextOverflow.Ellipsis
+        )
+        if (card.subtitle.isNotBlank()) {
+            Text(
+                card.subtitle, color = TextSecondary, fontSize = 12.sp,
+                maxLines = 2, overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun OnlineCollectionScreen(viewModel: MusicViewModel, onBack: () -> Unit) {
+    val collection by viewModel.onlineCollection.collectAsState()
+    val loading by viewModel.onlineLoading.collectAsState()
+    val currentSong by viewModel.playerController.currentSong.collectAsState()
+    val col = collection ?: return
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(DarkBackground)
+            .statusBarsPadding()
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Kembali", tint = Color.White)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    col.title.ifBlank { "YouTube Music" },
+                    color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+                if (col.subtitle.isNotBlank()) {
+                    Text(
+                        col.subtitle, color = TextSecondary, fontSize = 13.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        if (loading && col.songs.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = EmeraldGreen)
+            }
+            return
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 82.dp)
+        ) {
+            items(col.songs, key = { it.id }) { song ->
+                OnlineSongRow(
+                    viewModel = viewModel,
+                    song = song,
+                    isCurrent = currentSong?.id == song.id,
+                    onClick = { viewModel.playOnlineSong(song, col.songs) }
+                )
+            }
+            items(col.shelves) { shelf ->
+                Text(
+                    shelf.title,
+                    color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                    modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 8.dp)
+                )
+                LazyRow(contentPadding = PaddingValues(horizontal = 12.dp)) {
+                    items(shelf.cards) { card ->
+                        OnlineCardItem(card) { openCard(viewModel, card) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OnlineSongRow(
+    viewModel: MusicViewModel,
+    song: Song,
+    isCurrent: Boolean,
+    onClick: () -> Unit
+) {
+    val downloadingIds by viewModel.downloadingIds.collectAsState()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (!song.customCoverUri.isNullOrBlank()) {
+            AsyncImage(
+                model = song.customCoverUri,
+                contentDescription = null,
+                modifier = Modifier.size(52.dp).clip(RoundedCornerShape(8.dp)),
+                contentScale = ContentScale.Crop
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(TextSecondary.copy(alpha = 0.2f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.MusicNote, contentDescription = null, tint = TextSecondary)
+            }
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                song.title,
+                color = if (isCurrent) EmeraldGreen else Color.White,
+                fontSize = 15.sp,
+                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                listOf(song.artist, song.album).filter { it.isNotBlank() }.joinToString(" • "),
+                color = TextSecondary,
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (song.duration > 0) {
+            Text(formatOnlineDuration(song.duration), color = TextSecondary, fontSize = 13.sp)
+        }
+        IconButton(onClick = { viewModel.playOnlineRadio(song) }) {
+            Icon(Icons.Default.Radio, contentDescription = "Radio lagu ini", tint = TextSecondary)
+        }
+        if (downloadingIds.contains(song.id)) {
+            CircularProgressIndicator(
+                color = EmeraldGreen,
+                modifier = Modifier.size(20.dp),
+                strokeWidth = 2.dp
+            )
+        } else {
+            IconButton(onClick = { viewModel.downloadOnlineSong(song) }) {
+                Icon(Icons.Default.Download, contentDescription = "Unduh ke lokal", tint = TextSecondary)
+            }
+        }
+    }
+}
+
+private fun formatOnlineDuration(ms: Long): String {
+    val totalSeconds = ms / 1000
+    val minutes = totalSeconds / 60
+    val seconds = totalSeconds % 60
+    return if (minutes >= 60) {
+        "%d:%02d:%02d".format(minutes / 60, minutes % 60, seconds)
+    } else {
+        "%d:%02d".format(minutes, seconds)
+    }
+}

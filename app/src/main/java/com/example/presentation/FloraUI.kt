@@ -136,7 +136,7 @@ fun Modifier.bounceClick(
 
 // Screen navigation enum
 enum class FloraScreen {
-    HOME, SONGS, PLAYLISTS, ALBUMS, ARTISTS, SEARCH, SETTINGS, TAB_SETTINGS, LYRICS_SETTINGS, SONG_LIMIT_SETTINGS
+    HOME, SONGS, PLAYLISTS, ALBUMS, ARTISTS, SEARCH, SETTINGS, TAB_SETTINGS, LYRICS_SETTINGS, SONG_LIMIT_SETTINGS, ONLINE_LOGIN
 }
 
 // Sealed hierarchy for type-safe router states
@@ -244,6 +244,7 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
 
     val currentSong by viewModel.playerController.currentSong.collectAsState()
     val isPlaying by viewModel.playerController.isPlaying.collectAsState()
+    val onlineMode by viewModel.onlineMode.collectAsState()
 
     var showPlaylistManagerDialog by remember { mutableStateOf(false) }
     var songToAddPlaylist by remember { mutableStateOf<Song?>(null) }
@@ -307,9 +308,9 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
                     this.translationY = translateY
                 }
         ) {
-            if (!hasPermission) {
+            if (!hasPermission && !onlineMode) {
                 PermissionEmptyState(onRequestPermission = { launcher.launch(permissionsToRequest) })
-			} else if (isScanning) {
+			} else if (isScanning && !onlineMode) {
                 ScanningProgressState(progress = scanProgress, total = scanTotal)
             } else {
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -343,7 +344,12 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
                         modifier = Modifier.fillMaxSize()
                     ) { screen ->
                         when (screen) {
-                            FloraScreen.HOME -> HomeScreen(
+                            FloraScreen.HOME -> if (onlineMode) {
+                                OnlineHomeScreen(
+                                    viewModel = viewModel,
+                                    onSettingsClick = { currentScreen = FloraScreen.SETTINGS }
+                                )
+                            } else HomeScreen(
                                 viewModel = viewModel,
                                 selectedCategory = selectedCategory,
                                 onCategorySelect = { selectedCategory = it },
@@ -397,6 +403,11 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
                             FloraScreen.SONG_LIMIT_SETTINGS -> SongLimitSettingsScreen(
                                 viewModel = viewModel,
                                 onBackClick = { currentScreen = FloraScreen.SETTINGS }
+                            )
+                            FloraScreen.ONLINE_LOGIN -> OnlineLoginScreen(
+                                viewModel = viewModel,
+                                onBack = { currentScreen = FloraScreen.SETTINGS },
+                                onDone = { currentScreen = FloraScreen.HOME }
                             )
                             else -> Box(modifier = Modifier.fillMaxSize())
                         }
@@ -3807,6 +3818,8 @@ fun SettingsScreen(
     }
 
     val isGridView by viewModel.isGridView.collectAsState()
+    val onlineMode by viewModel.onlineMode.collectAsState()
+    val onlineLoggedIn by viewModel.onlineLoggedIn.collectAsState()
     var showFolderBlacklistDialog by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
@@ -3826,6 +3839,58 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 82.dp)
         ) {
+            item {
+                Text(
+                    text = "Mode",
+                    color = EmeraldGreen,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 8.dp)
+                )
+
+                ListItem(
+                    headlineContent = { Text("Mode Online", color = Color.White) },
+                    supportingContent = {
+                        Text(
+                            if (onlineMode) "Online: cari dan putar dari YouTube Music"
+                            else "Offline: putar musik dari penyimpanan lokal",
+                            color = TextSecondary
+                        )
+                    },
+                    trailingContent = {
+                        Switch(
+                            checked = onlineMode,
+                            onCheckedChange = { viewModel.setOnlineMode(it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = EmeraldGreen, checkedTrackColor = EmeraldGreen.copy(alpha = 0.5f))
+                        )
+                    },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent)
+                )
+
+                ListItem(
+                    modifier = Modifier.clickable {
+                        if (onlineLoggedIn) viewModel.logoutOnline()
+                        else onNavigate(FloraScreen.ONLINE_LOGIN)
+                    },
+                    headlineContent = {
+                        Text(
+                            if (onlineLoggedIn) "Keluar dari YouTube Music" else "Masuk ke YouTube Music",
+                            color = Color.White
+                        )
+                    },
+                    supportingContent = {
+                        Text(
+                            if (onlineLoggedIn) "Akun Google terhubung untuk mode online"
+                            else "Opsional: untuk rekomendasi & library akunmu",
+                            color = TextSecondary
+                        )
+                    },
+                    trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextSecondary) },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent)
+                )
+
+                HorizontalDivider(color = DividerSlate, modifier = Modifier.padding(horizontal = 16.dp))
+            }
+
             item {
                 Text(
                     text = "Tampilan",
