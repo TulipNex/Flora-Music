@@ -39,6 +39,16 @@ object YouTubeMusicClient {
     fun isOnline(song: Song): Boolean = song.path.startsWith("ytm://")
     fun videoIdOf(song: Song): String = song.path.removePrefix("ytm://")
 
+    /** Stable negative 64-bit id from a videoId (SHA-256 prefix), so two
+     *  different videos practically never collide like hashCode() could. */
+    fun stableId(videoId: String): Long {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(videoId.toByteArray())
+        var value = 0L
+        for (i in 0 until 8) value = (value shl 8) or (digest[i].toLong() and 0xFF)
+        return if (value == 0L || value == Long.MIN_VALUE) -1L else -kotlin.math.abs(value)
+    }
+
     // Optional signed-in session (stage 4): cookies from the Google login
     // WebView, set by the app after login / on startup. Never logged.
     @Volatile
@@ -49,8 +59,9 @@ object YouTubeMusicClient {
     /** SAPISIDHASH authorization for signed-in InnerTube requests. */
     fun authorizationHeader(): String? {
         val cookies = sessionCookies ?: return null
-        val sapisid = cookies.split(";").map { it.trim() }
-            .firstOrNull { it.startsWith("SAPISID=") || it.startsWith("__Secure-3PAPISID=") }
+        val parts = cookies.split(";").map { it.trim() }
+        val sapisid = (parts.firstOrNull { it.startsWith("__Secure-3PAPISID=") }
+            ?: parts.firstOrNull { it.startsWith("SAPISID=") })
             ?.substringAfter("=") ?: return null
         val timestamp = System.currentTimeMillis() / 1000
         val hash = java.security.MessageDigest.getInstance("SHA-1")
@@ -94,18 +105,24 @@ object YouTubeMusicClient {
         parseSearchResults(JSONObject(text))
     }
 
-    /** Resolves a playable audio stream URL for [videoId]. */
-    suspend fun streamUrl(videoId: String): String = withContext(Dispatchers.IO) {
+    data class StreamInfo(val url: String, val userAgent: String, val itag: Int)
+
+    /** Resolves a playable audio stream for [videoId], with the
+     *  User-Agent of the client that obtained it (googlevideo URLs are
+     *  tied to that client). */
+    suspend fun stream(videoId: String): StreamInfo = withContext(Dispatchers.IO) {
         var lastError: Exception? = null
         for (client in PLAYER_CLIENTS) {
             try {
-                return@withContext playerStreamUrl(videoId, client)
+                return@withContext playerStream(videoId, client)
             } catch (e: Exception) {
                 lastError = e
             }
         }
         throw lastError ?: IllegalStateException("Stream tidak tersedia")
     }
+
+    suspend fun streamUrl(videoId: String): String = stream(videoId).url
 
     private data class PlayerClient(
         val name: String,
@@ -134,7 +151,7 @@ object YouTubeMusicClient {
         )
     )
 
-    private fun playerStreamUrl(videoId: String, client: PlayerClient): String {
+    private fun playerStream(videoId: String, client: PlayerClient): StreamInfo {
         val clientJson = JSONObject().apply {
             put("clientName", client.name)
             put("clientVersion", client.version)
@@ -175,7 +192,7 @@ object YouTubeMusicClient {
                 val f = formats.optJSONObject(i) ?: continue
                 if (f.optInt("itag") == itag) {
                     val url = f.optString("url")
-                    if (url.isNotBlank()) return url
+                    if (url.isNotBlank()) return StreamInfo(url, client.userAgent, itag)
                 }
             }
         }
@@ -214,7 +231,13 @@ object YouTubeMusicClient {
         val videoId = titleRuns.optJSONObject(0)
             ?.optJSONObject("navigationEndpoint")?.optJSONObject("watchEndpoint")?.optString("videoId")
             ?.takeIf { it.isNotBlank() }
-            ?: findVideoId(item)
+            ?: item.optJSONObject("overlay")
+                ?.optJSONObject("musicItemThumbnailOverlayRenderer")
+                ?.optJSONObject("content")
+                ?.optJSONObject("musicPlayButtonRenderer")
+                ?.optJSONObject("playNavigationEndpoint")
+                ?.optJSONObject("watchEndpoint")?.optString("videoId")
+                ?.takeIf { it.isNotBlank() }
             ?: return null
 
         var artist = "Unknown"
@@ -223,16 +246,38 @@ object YouTubeMusicClient {
         if (columns.length() > 1) {
             val runs = runsOf(columns.optJSONObject(1))
             if (runs != null) {
-                val texts = (0 until runs.length()).mapNotNull {
-                    runs.optJSONObject(it)?.optString("text")?.trim()?.takeIf { t -> t.isNotEmpty() && t != "•" && t != "·" }
+                // Identify runs by their navigation endpoint: artist runs
+                // browse to a UC… channel, album runs to an MPRE… page.
+                // This survives multi-artist lines and "views" text that
+                // positional parsing misread as the album.
+                val artists = mutableListOf<String>()
+                for (i in 0 until runs.length()) {
+                    val run = runs.optJSONObject(i) ?: continue
+                    val text = run.optString("text").trim()
+                    if (text.isEmpty() || text == "•" || text == "·") continue
+                    if (text.matches(Regex("""\d+:\d{2}(:\d{2})?"""))) {
+                        durationMs = parseDuration(text)
+                        continue
+                    }
+                    val browseId = run.optJSONObject("navigationEndpoint")
+                        ?.optJSONObject("browseEndpoint")?.optString("browseId") ?: ""
+                    when {
+                        browseId.startsWith("UC") -> artists.add(text)
+                        browseId.startsWith("MPRE") -> if (album.isEmpty()) album = text
+                    }
                 }
-                // Typical shape: [type?, artist, album?, duration]
-                val durationText = texts.lastOrNull { it.matches(Regex("""\d+:\d{2}(:\d{2})?""")) }
-                if (durationText != null) durationMs = parseDuration(durationText)
-                val rest = texts.filter { it != durationText }
-                    .filter { !it.equals("Lagu", true) && !it.equals("Song", true) }
-                if (rest.isNotEmpty()) artist = rest[0]
-                if (rest.size > 1) album = rest[1]
+                if (artists.isNotEmpty()) {
+                    artist = artists.joinToString(", ")
+                } else {
+                    // Fallback: positional, skipping type labels.
+                    val texts = (0 until runs.length()).mapNotNull {
+                        runs.optJSONObject(it)?.optString("text")?.trim()
+                            ?.takeIf { t -> t.isNotEmpty() && t != "•" && t != "·" }
+                    }.filter { !it.matches(Regex("""\d+:\d{2}(:\d{2})?""")) }
+                        .filter { !it.equals("Lagu", true) && !it.equals("Song", true) }
+                    if (texts.isNotEmpty()) artist = texts[0]
+                    if (texts.size > 1 && album.isEmpty()) album = texts[1]
+                }
             }
         }
 
@@ -244,7 +289,7 @@ object YouTubeMusicClient {
             ?.replace(Regex("""=w\d+-h\d+"""), "=w544-h544")
 
         return Song(
-            id = -videoId.hashCode().toLong().let { if (it == 0L) -1L else it },
+            id = stableId(videoId),
             title = title,
             artist = artist,
             album = album,

@@ -41,10 +41,25 @@ class LyricsRepository(
     suspend fun getLyricsSources(song: Song): List<LyricsSourceResult> =
         if (isInternetAvailable(context)) sourceManager.fetch(song) else emptyList()
 
-    /** The chosen variant (pin or top priority) as regular [LyricsData]. */
-    suspend fun getLyricsChosen(song: Song): LyricsData? {
+    /** The chosen variant (pin or top priority) as regular [LyricsData].
+     *  Manual edits win, then the DB cache (keyed by the stable song id),
+     *  then a fresh multi-source fetch that is cached for next time. */
+    suspend fun getLyricsChosen(song: Song): LyricsData? = withContext(Dispatchers.IO) {
+        if (ManualLyricsStore.isManual(context, song.id)) {
+            return@withContext lyricsFromSong(song)
+        }
+        val cached = try { lyricsDao.getLyricsByTrackId(song.id) } catch (e: Exception) { null }
+        if (cached != null) return@withContext cached.toDomainModel(moshi)
         val results = getLyricsSources(song)
-        return sourceManager.choose(results, sourceManager.songKey(song))?.toLyricsData()
+        val chosen = sourceManager.choose(results, sourceManager.songKey(song))?.toLyricsData()
+        if (chosen != null) {
+            try {
+                lyricsDao.insertLyrics(LyricsEntity.fromDomainModel(moshi, song.id, song, chosen))
+            } catch (e: Exception) {
+                // ignore caching failure
+            }
+        }
+        chosen
     }
 
     suspend fun getLyrics(song: Song): LyricsData? = withContext(Dispatchers.IO) {

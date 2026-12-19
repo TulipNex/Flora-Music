@@ -50,7 +50,10 @@ class LyricsSourceManager(context: Context) {
             providers.map { provider ->
                 async {
                     try {
-                        provider.fetch(song)
+                        // One slow provider must not hold up all lyrics.
+                        kotlinx.coroutines.withTimeoutOrNull(12_000) {
+                            provider.fetch(song)
+                        } ?: emptyList()
                     } catch (e: Exception) {
                         if (e is kotlinx.coroutines.CancellationException) throw e
                         emptyList()
