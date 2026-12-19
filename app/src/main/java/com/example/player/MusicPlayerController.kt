@@ -26,11 +26,16 @@ class MusicPlayerController(
     private val tag = "MusicPlayerController"
     
     val player: ExoPlayer get() = exoPlayer
+
+    // Kept so the User-Agent can match whichever client resolved the
+    // current online stream (visionOS vs iOS URLs are client-bound).
+    private lateinit var httpFactory: androidx.media3.datasource.DefaultHttpDataSource.Factory
+
     private var exoPlayer: ExoPlayer = run {
         val appContext = context.applicationContext
         // googlevideo stream URLs are tied to the client that requested
         // them; without a matching User-Agent they can be refused.
-        val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+        httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
             .setUserAgent("com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)")
             .setAllowCrossProtocolRedirects(true)
         val defaultFactory = androidx.media3.datasource.DefaultDataSource.Factory(
@@ -242,9 +247,11 @@ class MusicPlayerController(
         onlineResolveJob?.cancel()
         onlineResolveJob = scope.launch {
             try {
-                val url = com.example.online.YouTubeMusicClient.streamUrl(
+                val stream = com.example.online.YouTubeMusicClient.stream(
                     com.example.online.YouTubeMusicClient.videoIdOf(song)
                 )
+                val url = stream.url
+                httpFactory.setUserAgent(stream.userAgent)
                 if (_currentSong.value?.id != song.id) return@launch
                 val metadata = androidx.media3.common.MediaMetadata.Builder()
                     .setTitle(song.title)

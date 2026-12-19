@@ -142,6 +142,15 @@ object YouTubeMusicClient {
             )
         ),
         PlayerClient(
+            name = "ANDROID_VR", id = "28", version = "1.65.10",
+            userAgent = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            extra = mapOf(
+                "deviceMake" to "Oculus", "deviceModel" to "Quest 3",
+                "osName" to "Android", "osVersion" to "12L",
+                "androidSdkVersion" to 32
+            )
+        ),
+        PlayerClient(
             name = "IOS", id = "5", version = "20.10.4",
             userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
             extra = mapOf(
