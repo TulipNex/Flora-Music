@@ -2242,7 +2242,7 @@ fun SongMetadataEditScreen(
     var title by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(editingSong.title) }
     var artist by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(editingSong.artist) }
     var album by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(editingSong.album) }
-    var lyrics by rememberSaveable(editingSong.id, editingSong.path, saver = androidx.compose.ui.text.input.TextFieldValue.Saver) {
+    var lyrics by rememberSaveable(editingSong.id, editingSong.path, stateSaver = androidx.compose.ui.text.input.TextFieldValue.Saver) {
         mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(editingSong.lyricsSynced ?: editingSong.lyricsEmbedded ?: ""))
     }
     val playbackPosition by viewModel.playerController.playbackPosition.collectAsState()

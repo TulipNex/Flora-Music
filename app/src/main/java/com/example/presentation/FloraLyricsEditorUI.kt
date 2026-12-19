@@ -129,7 +129,7 @@ fun FloraLyricsEditorDialog(
     var isSyncedMode by rememberSaveable {
         mutableStateOf(parseRawLyricsToLines(initialLyrics).any { it.timestampMs != null })
     }
-    var rawText by rememberSaveable(saver = TextFieldValue.Saver) {
+    var rawText by rememberSaveable(stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(initialLyrics))
     }
     val lines = rememberSaveable(

@@ -204,13 +204,13 @@ fun OnlineLoginScreen(
                                         // The popup has done its one
                                         // job; leaving it alive leaked
                                         // a WebView per popup tap.
-                                        popupView?.post { popupView.destroy() }
+                                        popupView?.let { pv -> pv.post { pv.destroy() } }
                                     }
                                     return true
                                 }
                             }
                             transport.webView = popup
-                            resultMsg.sendToTarget()
+                            resultMsg?.sendToTarget()
                             return true
                         }
                     }

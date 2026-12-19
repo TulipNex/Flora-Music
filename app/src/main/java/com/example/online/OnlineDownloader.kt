@@ -8,6 +8,7 @@ import android.os.StatFs
 import android.net.Uri
 import android.provider.MediaStore
 import com.example.domain.model.Song
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -162,7 +163,7 @@ object OnlineDownloader {
             // (or a stalled chunk) stops now, not at the 60s timeout.
             val call = http.newCall(request)
             val cancelHandler = currentCoroutineContext().job
-                .invokeOnCancellation { call.cancel() }
+                .invokeOnCompletion { cause -> if (cause is CancellationException) call.cancel() }
             var fullBodyUnknownLength = false
             var forbidden = false
             try {
