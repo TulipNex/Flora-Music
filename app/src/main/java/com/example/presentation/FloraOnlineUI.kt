@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -36,6 +37,7 @@ import com.example.online.OnlineCard
 import com.example.ui.theme.DarkBackground
 import com.example.ui.theme.EmeraldGreen
 import com.example.ui.theme.TextSecondary
+import kotlinx.coroutines.delay
 
 /**
  * Online mode home: YouTube Music shelves when idle, mixed search results
@@ -137,6 +139,8 @@ fun OnlineHomeScreen(
             })
         )
 
+        DownloadMessageBanner(viewModel)
+
         when {
             searching || (loading && !searched) ->
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -221,11 +225,13 @@ fun OnlineHomeScreen(
 private fun openCard(viewModel: MusicViewModel, card: OnlineCard) {
     when {
         card.browseId != null -> viewModel.openOnlineCollection(card.browseId)
-        // A song card's playlistId is its radio playlist (RD…), not a
-        // collection to open; a real playlist card has no videoId or
-        // a PL…/OLAK… playlistId.
-        card.videoId != null &&
-            (card.playlistId == null || card.playlistId.startsWith("RD")) ->
+        // A card carrying a videoId is a song/video card: its
+        // playlistId is context (its RD… radio, or the OLAK… album
+        // playlist on an artist page's Video shelf), not a collection
+        // to open. Tapping a video there opened the album page
+        // instead of playing anything. A real playlist card carries
+        // a browseId or a bare playlistId, no videoId.
+        card.videoId != null ->
             viewModel.playOnlineRadio(
                 Song(
                     id = com.example.online.YouTubeMusicClient.stableId(card.videoId),
@@ -319,6 +325,8 @@ private fun OnlineCollectionScreen(viewModel: MusicViewModel, onBack: () -> Unit
             }
         }
 
+        DownloadMessageBanner(viewModel)
+
         if (loading && col.songs.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = EmeraldGreen)
@@ -340,12 +348,14 @@ private fun OnlineCollectionScreen(viewModel: MusicViewModel, onBack: () -> Unit
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 82.dp)
         ) {
-            items(col.songs, key = { it.path }) { song ->
+            // Index in the key: a playlist may list the same song
+            // twice, and duplicate path keys crash the LazyColumn.
+            itemsIndexed(col.songs, key = { i, song -> "$i:${song.path}" }) { i, song ->
                 OnlineSongRow(
                     viewModel = viewModel,
                     song = song,
                     isCurrent = currentSong?.path == song.path,
-                    onClick = { viewModel.playOnlineSong(song, col.songs) }
+                    onClick = { viewModel.playOnlineSong(song, col.songs, i) }
                 )
             }
             items(col.shelves) { shelf ->
@@ -360,6 +370,41 @@ private fun OnlineCollectionScreen(viewModel: MusicViewModel, onBack: () -> Unit
                     }
                 }
             }
+        }
+    }
+}
+
+/** Download outcome banner, visible over populated lists too (the
+ *  shared online error only renders on empty screens). */
+@Composable
+private fun DownloadMessageBanner(viewModel: MusicViewModel) {
+    val message by viewModel.downloadMessage.collectAsState()
+    val current = message ?: return
+    LaunchedEffect(current) {
+        delay(5000)
+        viewModel.clearDownloadMessage(current)
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(EmeraldGreen.copy(alpha = 0.18f))
+            .padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            current,
+            color = Color.White,
+            fontSize = 13.sp,
+            modifier = Modifier.weight(1f)
+        )
+        IconButton(onClick = { viewModel.clearDownloadMessage(current) }) {
+            Icon(
+                Icons.Default.Close,
+                contentDescription = "Tutup pesan unduhan",
+                tint = TextSecondary
+            )
         }
     }
 }
@@ -422,11 +467,15 @@ private fun OnlineSongRow(
             Icon(Icons.Default.Radio, contentDescription = "Radio lagu ini", tint = TextSecondary)
         }
         if (downloadingIds.contains(song.id)) {
-            CircularProgressIndicator(
-                color = EmeraldGreen,
-                modifier = Modifier.size(20.dp),
-                strokeWidth = 2.dp
-            )
+            // Tap the spinner to cancel; a stalled download otherwise
+            // had no way out short of killing the app.
+            IconButton(onClick = { viewModel.cancelDownload(song.id) }) {
+                CircularProgressIndicator(
+                    color = EmeraldGreen,
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.dp
+                )
+            }
         } else {
             IconButton(onClick = { viewModel.downloadOnlineSong(song) }) {
                 Icon(Icons.Default.Download, contentDescription = "Unduh ke lokal", tint = TextSecondary)

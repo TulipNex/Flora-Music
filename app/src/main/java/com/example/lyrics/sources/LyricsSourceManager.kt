@@ -82,8 +82,28 @@ class LyricsSourceManager(context: Context) {
     fun setPin(songKey: String, variant: LyricsVariant?) {
         prefs.edit().apply {
             if (variant == null) remove(pinKey(songKey))
-            else putString(pinKey(songKey), variant.name)
+            else {
+                putString(pinKey(songKey), variant.name)
+                // A fresh pin gets an immediate attempt, not the
+                // leftover backoff of an earlier identical pin.
+                remove(pinAttemptKey(songKey, variant))
+            }
         }.apply()
+    }
+
+    /**
+     * When a fetch last ran for [songKey] without producing its pinned
+     * variant. Without this, a pin whose variant a song simply does not
+     * have (or that is disabled) made every play re-ask every provider:
+     * the cache never matches the pin, so it always "needs refetch".
+     */
+    fun pinAttemptAt(songKey: String, variant: LyricsVariant): Long =
+        prefs.getLong(pinAttemptKey(songKey, variant), 0L)
+
+    fun markPinAttempt(songKey: String, variant: LyricsVariant) {
+        prefs.edit()
+            .putLong(pinAttemptKey(songKey, variant), System.currentTimeMillis())
+            .apply()
     }
 
     /** Custom priority order; variants not listed keep default order after. */
@@ -121,6 +141,9 @@ class LyricsSourceManager(context: Context) {
             .orEmpty()
 
     private fun pinKey(songKey: String) = "lyrics_pin_$songKey"
+
+    private fun pinAttemptKey(songKey: String, variant: LyricsVariant) =
+        "lyrics_pin_attempt_${songKey}_${variant.name}"
 
     private companion object {
         const val KEY_ORDER = "lyrics_source_order"

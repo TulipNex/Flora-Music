@@ -1,6 +1,7 @@
 package com.example.presentation
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -9,10 +10,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -23,7 +28,10 @@ fun WheelPicker(
     onValueChange: (Int) -> Unit
 ) {
     val items = range.toList()
-    val itemHeight = 48.dp
+    // Grow with the system font scale: at large fonts the 36sp
+    // selected number was clipped inside the fixed 48dp row.
+    val fontScale = LocalDensity.current.fontScale
+    val itemHeight = (48f * fontScale.coerceAtLeast(1f)).dp
     val realCount = items.size
     
     // Start at a large index to simulate infinite scrolling
@@ -33,6 +41,7 @@ fun WheelPicker(
     val startIndex = middle - (middle % realCount) + initialIndex - 1
     
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = startIndex)
+    val coroutineScope = rememberCoroutineScope()
     val snapBehavior = rememberSnapFlingBehavior(lazyListState = listState)
     
     LaunchedEffect(listState) {
@@ -57,7 +66,17 @@ fun WheelPicker(
             Box(
                 modifier = Modifier
                     .height(itemHeight)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .semantics { selected = isSelected }
+                    // Tapping a visible number selects it: the wheel
+                    // was drag-only, so switch/keyboard/TalkBack users
+                    // could not set the sleep timer at all. The center
+                    // row is firstVisibleItemIndex + 1.
+                    .clickable(onClickLabel = "Pilih ${items[realIndex]}") {
+                        coroutineScope.launch {
+                            listState.animateScrollToItem((index - 1).coerceAtLeast(0))
+                        }
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 Text(

@@ -86,12 +86,17 @@ import kotlinx.coroutines.launch
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.ui.composed
+import androidx.compose.ui.semantics.Role
 import androidx.compose.material3.ripple
 import androidx.compose.material3.LocalUseFallbackRippleImplementation
 
 import androidx.compose.foundation.LocalIndication
 
-fun Modifier.bounceClick(onClick: () -> Unit) = bounceClick(showIndication = true, onClick = onClick, onLongClick = null)
+fun Modifier.bounceClick(
+    role: Role? = null,
+    onClickLabel: String? = null,
+    onClick: () -> Unit
+) = bounceClick(showIndication = true, onClick = onClick, onLongClick = null, role = role, onClickLabel = onClickLabel)
 
 fun Modifier.bounceClick(
     showIndication: Boolean,
@@ -107,7 +112,9 @@ fun Modifier.bounceClick(
 fun Modifier.bounceClick(
     showIndication: Boolean,
     onClick: () -> Unit,
-    onLongClick: (() -> Unit)?
+    onLongClick: (() -> Unit)?,
+    role: Role? = null,
+    onClickLabel: String? = null
 ) = composed {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
@@ -129,6 +136,8 @@ fun Modifier.bounceClick(
         .combinedClickable(
             interactionSource = interactionSource,
             indication = if (showIndication) LocalIndication.current else null,
+            onClickLabel = onClickLabel,
+            role = role,
             onClick = onClick,
             onLongClick = onLongClick
         )
@@ -164,6 +173,15 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
     val permissionsToRequest = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             arrayOf(Manifest.permission.READ_MEDIA_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
+        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            // Downloads write to the public Music/Flora folder on
+            // these versions, which needs the write grant too; it
+            // was declared in the manifest but never requested, so
+            // every download failed with a file error.
+            arrayOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            )
         } else {
             arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
@@ -194,7 +212,26 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
     }
 
     var currentScreen by rememberSaveable { mutableStateOf(FloraScreen.HOME) }
-    var activePlaylistForDetail by remember { mutableStateOf<Playlist?>(null) }
+    // Playlist is not saveable, so keep id+name: rotation used to drop
+    // the open playlist detail back to Home (album/artist/genre
+    // details already survived). createdAt is pinned so the derived
+    // Playlist stays equal across recreation.
+    var activePlaylistId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var activePlaylistName by rememberSaveable { mutableStateOf<String?>(null) }
+    val activePlaylistForDetail = remember(activePlaylistId, activePlaylistName) {
+        val id = activePlaylistId
+        val name = activePlaylistName
+        if (id != null && name != null) Playlist(id = id, name = name, createdAt = 0L)
+        else null
+    }
+    val openPlaylistDetail: (Playlist) -> Unit = { playlist ->
+        activePlaylistId = playlist.id
+        activePlaylistName = playlist.name
+    }
+    val closePlaylistDetail: () -> Unit = {
+        activePlaylistId = null
+        activePlaylistName = null
+    }
     var activeAlbumName by rememberSaveable { mutableStateOf<String?>(null) }
     var activeArtistName by rememberSaveable { mutableStateOf<String?>(null) }
     var activeGenreName by rememberSaveable { mutableStateOf<String?>(null) }
@@ -233,7 +270,7 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
         when {
             isFullPlayerVisible -> isFullPlayerVisible = false
             isOnlineCollectionOpen -> viewModel.closeOnlineCollection()
-            activePlaylistForDetail != null -> activePlaylistForDetail = null
+            activePlaylistForDetail != null -> closePlaylistDetail()
             activeAlbumName != null -> activeAlbumName = null
             activeArtistName != null -> activeArtistName = null
             activeGenreName != null -> activeGenreName = null
@@ -372,7 +409,7 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
                                 onCategorySelect = { selectedCategory = it },
                                 scrollState = homeScrollState,
                                 onScreenNavigate = { currentScreen = it },
-                                onPlaylistSelect = { activePlaylistForDetail = it },
+                                onPlaylistSelect = openPlaylistDetail,
                                 onAlbumSelect = { activeAlbumName = it },
                                 onArtistSelect = { activeArtistName = it },
                                 onGenreSelect = { activeGenreName = it },
@@ -393,7 +430,7 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
                             )
                             FloraScreen.PLAYLISTS -> PlaylistsTab(
                                 viewModel = viewModel,
-                                onPlaylistSelect = { activePlaylistForDetail = it }
+                                onPlaylistSelect = openPlaylistDetail
                             )
                             FloraScreen.SEARCH -> SearchTabScreen(
                                 viewModel = viewModel,
@@ -475,7 +512,7 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
                                         PlaylistDetailScreen(
                                             playlist = state.playlist,
                                             viewModel = viewModel,
-                                            onBackClick = { activePlaylistForDetail = null },
+                                            onBackClick = closePlaylistDetail,
                                             onSongClick = { song, list -> viewModel.playSong(song, list) },
                                             onAddToPlaylist = { s ->
                                                 songToAddPlaylist = s
@@ -700,7 +737,7 @@ fun MiniPlayerBar(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(64.dp)
+            .heightIn(min = 64.dp)
             .background(Color(0xFF1C221F)) // Distinct dark gray background from DarkBackground (0xFF0A0D0B)
             .bounceClick(onClick = onBarClick)
             .testTag("mini_player_bar")
@@ -780,7 +817,7 @@ fun MiniPlayerBar(
                     } else {
                         Icon(
                             imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = "Play/Pause",
+                            contentDescription = if (isPlaying) "Jeda" else "Putar",
                             tint = Color.White,
                             modifier = Modifier.size(24.dp)
                         )
@@ -840,6 +877,7 @@ fun HomeScreen(
     val recentlyAddedValue by viewModel.recentlyAddedValue.collectAsState()
     val recentlyAddedUnit by viewModel.recentlyAddedUnit.collectAsState()
     val allPlaylists by viewModel.allPlaylists.collectAsState()
+    val currentSong by viewModel.playerController.currentSong.collectAsState()
     val albumCoverPrefs by viewModel.albumCoverPrefs.collectAsState()
     val artistCoverPrefs by viewModel.artistCoverPrefs.collectAsState()
 
@@ -866,8 +904,9 @@ fun HomeScreen(
     var songSortOrder by remember { mutableStateOf("Judul") }
     var songSortAscending by remember { mutableStateOf(true) }
     var showSortMenu by remember { mutableStateOf(false) }
-    var showCreatePlaylistDialog by remember { mutableStateOf(false) }
-    var newPlaylistName by remember { mutableStateOf("") }
+    var showCreatePlaylistDialog by rememberSaveable { mutableStateOf(false) }
+    var newPlaylistName by rememberSaveable { mutableStateOf("") }
+    var creatingPlaylist by remember { mutableStateOf(false) }
     var selectedSongForOptions by remember { mutableStateOf<Song?>(null) }
     var selectedSongForDetails by remember { mutableStateOf<Song?>(null) }
     var songToDelete by remember { mutableStateOf<Song?>(null) }
@@ -1137,7 +1176,7 @@ fun HomeScreen(
                     items(sortedSongs, key = { it.id }) { song ->
                         HomeSongListRowItem(
                             song = song,
-                            isCurrent = false,
+                            isCurrent = currentSong?.id == song.id,
                             onClick = { onSongClick(song, sortedSongs) },
                             onOptionClick = { selectedSongForOptions = song }
                         )
@@ -1297,7 +1336,7 @@ fun HomeScreen(
                     }
                 } else {
                     items(favorites, key = { "fav_main_list_" + it.id }) { song ->
-                        HomeSongListRowItem(song = song, isCurrent = false, onClick = { onSongClick(song, favorites) }, onOptionClick = { selectedSongForOptions = song })
+                        HomeSongListRowItem(song = song, isCurrent = currentSong?.id == song.id, onClick = { onSongClick(song, favorites) }, onOptionClick = { selectedSongForOptions = song })
                     }
                 }
             }
@@ -1328,7 +1367,7 @@ fun HomeScreen(
                     }
                 } else {
                     items(recentlyPlayed, key = { "hist_main_list_" + it.id }) { song ->
-                        HomeSongListRowItem(song = song, isCurrent = false, onClick = { onSongClick(song, recentlyPlayed) }, onOptionClick = { selectedSongForOptions = song })
+                        HomeSongListRowItem(song = song, isCurrent = currentSong?.id == song.id, onClick = { onSongClick(song, recentlyPlayed) }, onOptionClick = { selectedSongForOptions = song })
                     }
                 }
             }
@@ -1359,7 +1398,7 @@ fun HomeScreen(
                     }
                 } else {
                     items(mostPlayed, key = { "top_main_list_" + it.id }) { song ->
-                        HomeSongListRowItem(song = song, isCurrent = false, onClick = { onSongClick(song, mostPlayed) }, onOptionClick = { selectedSongForOptions = song })
+                        HomeSongListRowItem(song = song, isCurrent = currentSong?.id == song.id, onClick = { onSongClick(song, mostPlayed) }, onOptionClick = { selectedSongForOptions = song })
                     }
                 }
             }
@@ -1390,7 +1429,7 @@ fun HomeScreen(
                     }
                 } else {
                     items(recentlyAdded, key = { "new_main_list_" + it.id }) { song ->
-                        HomeSongListRowItem(song = song, isCurrent = false, onClick = { onSongClick(song, recentlyAdded) }, onOptionClick = { selectedSongForOptions = song })
+                        HomeSongListRowItem(song = song, isCurrent = currentSong?.id == song.id, onClick = { onSongClick(song, recentlyAdded) }, onOptionClick = { selectedSongForOptions = song })
                     }
                 }
             }
@@ -1520,7 +1559,7 @@ fun HomeScreen(
                                 items(favorites, key = { "fav_list_${it.id}" }) { song ->
                                     HomeSongListRowItem(
                                         song = song,
-                                        isCurrent = false,
+                                        isCurrent = currentSong?.id == song.id,
                                         onClick = { onSongClick(song, favorites) },
                                         onOptionClick = { selectedSongForOptions = song }
                                     )
@@ -1560,7 +1599,7 @@ fun HomeScreen(
                                 items(recentlyPlayed, key = { "hist_list_${it.id}" }) { song ->
                                     HomeSongListRowItem(
                                         song = song,
-                                        isCurrent = false,
+                                        isCurrent = currentSong?.id == song.id,
                                         onClick = { onSongClick(song, recentlyPlayed) },
                                         onOptionClick = { selectedSongForOptions = song }
                                     )
@@ -1600,7 +1639,7 @@ fun HomeScreen(
                                 items(mostPlayed, key = { "top_list_${it.id}" }) { song ->
                                     HomeSongListRowItem(
                                         song = song,
-                                        isCurrent = false,
+                                        isCurrent = currentSong?.id == song.id,
                                         onClick = { onSongClick(song, mostPlayed) },
                                         onOptionClick = { selectedSongForOptions = song }
                                     )
@@ -1640,7 +1679,7 @@ fun HomeScreen(
                                 items(recentlyAdded, key = { "new_list_${it.id}" }) { song ->
                                     HomeSongListRowItem(
                                         song = song,
-                                        isCurrent = false,
+                                        isCurrent = currentSong?.id == song.id,
                                         onClick = { onSongClick(song, recentlyAdded) },
                                         onOptionClick = { selectedSongForOptions = song }
                                     )
@@ -1820,7 +1859,7 @@ fun HomeScreen(
 
     if (showCreatePlaylistDialog) {
         AlertDialog(
-            onDismissRequest = { showCreatePlaylistDialog = false },
+            onDismissRequest = { if (!creatingPlaylist) showCreatePlaylistDialog = false },
             title = { Text("Playlist Baru", color = Color.White, fontWeight = FontWeight.Bold) },
             text = {
                 OutlinedTextField(
@@ -1840,10 +1879,28 @@ fun HomeScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        if (newPlaylistName.isNotBlank()) {
-                            viewModel.createPlaylist(newPlaylistName)
-                            newPlaylistName = ""
-                            showCreatePlaylistDialog = false
+                        if (newPlaylistName.isNotBlank() && !creatingPlaylist) {
+                            creatingPlaylist = true
+                            val name = newPlaylistName.trim()
+                            viewModel.createPlaylist(name) { created ->
+                                creatingPlaylist = false
+                                when (created) {
+                                    true -> {
+                                        newPlaylistName = ""
+                                        showCreatePlaylistDialog = false
+                                    }
+                                    false -> Toast.makeText(
+                                        context,
+                                        "Playlist \"$name\" sudah ada",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    null -> Toast.makeText(
+                                        context,
+                                        "Gagal membuat playlist",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen)
@@ -1852,7 +1909,10 @@ fun HomeScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showCreatePlaylistDialog = false }) {
+                TextButton(
+                    onClick = { showCreatePlaylistDialog = false },
+                    enabled = !creatingPlaylist
+                ) {
                     Text("Batal", color = TextSecondary)
                 }
             },
@@ -2493,9 +2553,11 @@ fun PlaylistsTab(
     onPlaylistSelect: (Playlist) -> Unit
 ) {
     val playlists by viewModel.allPlaylists.collectAsState()
+    val context = LocalContext.current
 
-    var showCreateDialog by remember { mutableStateOf(false) }
-    var newPlaylistName by remember { mutableStateOf("") }
+    var showCreateDialog by rememberSaveable { mutableStateOf(false) }
+    var newPlaylistName by rememberSaveable { mutableStateOf("") }
+    var creatingPlaylist by remember { mutableStateOf(false) }
     // Deleting from this tab used to happen on the trash tap itself,
     // with no confirmation (the detail screen already confirms).
     var playlistToDelete by remember { mutableStateOf<Playlist?>(null) }
@@ -2537,7 +2599,7 @@ fun PlaylistsTab(
             }
         } else {
             LazyColumn(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(playlists) { play ->
+                items(playlists, key = { it.id }) { play ->
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2552,10 +2614,20 @@ fun PlaylistsTab(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
                                 Icon(Icons.Default.QueueMusic, contentDescription = null, tint = EmeraldGreen, modifier = Modifier.size(32.dp))
                                 Spacer(modifier = Modifier.width(16.dp))
-                                Text(play.name, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                Text(
+                                    play.name,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
 
                             IconButton(onClick = { playlistToDelete = play }) {
@@ -2576,7 +2648,15 @@ fun PlaylistsTab(
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.deletePlaylist(target.id)
+                        viewModel.deletePlaylist(target.id) { deleted ->
+                            if (!deleted) {
+                                Toast.makeText(
+                                    context,
+                                    "Gagal menghapus playlist",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
                         playlistToDelete = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color.Red.copy(alpha = 0.8f))
@@ -2595,7 +2675,7 @@ fun PlaylistsTab(
 
     if (showCreateDialog) {
         AlertDialog(
-            onDismissRequest = { showCreateDialog = false },
+            onDismissRequest = { if (!creatingPlaylist) showCreateDialog = false },
             title = { Text("Playlist Baru", color = Color.White, fontWeight = FontWeight.Bold) },
             text = {
                 OutlinedTextField(
@@ -2613,10 +2693,28 @@ fun PlaylistsTab(
             confirmButton = {
                 Button(
                     onClick = {
-                        if (newPlaylistName.isNotBlank()) {
-                            viewModel.createPlaylist(newPlaylistName)
-                            newPlaylistName = ""
-                            showCreateDialog = false
+                        if (newPlaylistName.isNotBlank() && !creatingPlaylist) {
+                            creatingPlaylist = true
+                            val name = newPlaylistName.trim()
+                            viewModel.createPlaylist(name) { created ->
+                                creatingPlaylist = false
+                                when (created) {
+                                    true -> {
+                                        newPlaylistName = ""
+                                        showCreateDialog = false
+                                    }
+                                    false -> Toast.makeText(
+                                        context,
+                                        "Playlist \"$name\" sudah ada",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    null -> Toast.makeText(
+                                        context,
+                                        "Gagal membuat playlist",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen)
@@ -2625,7 +2723,10 @@ fun PlaylistsTab(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showCreateDialog = false }) {
+                TextButton(
+                    onClick = { showCreateDialog = false },
+                    enabled = !creatingPlaylist
+                ) {
                     Text("Batal", color = TextSecondary)
                 }
             },
@@ -2857,6 +2958,11 @@ fun PlaylistDetailScreen(
         emptyList()
     }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    // Removing a song was one accidental tap on the red icon beside
+    // the row, with no confirmation or undo.
+    var songToRemove by remember { mutableStateOf<Song?>(null) }
+    val currentSong by viewModel.playerController.currentSong.collectAsState()
+    val context = LocalContext.current
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
         Row(
@@ -2908,9 +3014,22 @@ fun PlaylistDetailScreen(
                 confirmButton = {
                     Button(
                         onClick = {
-                            viewModel.deletePlaylist(playlist.id)
-                            showDeleteConfirm = false
-                            onBackClick()
+                            // Leave only once it actually deleted;
+                            // navigating away first made a failed
+                            // delete look successful until the
+                            // playlist reappeared in the tab.
+                            viewModel.deletePlaylist(playlist.id) { deleted ->
+                                showDeleteConfirm = false
+                                if (deleted) {
+                                    onBackClick()
+                                } else {
+                                    Toast.makeText(
+                                        context,
+                                        "Gagal menghapus playlist",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = Color.Red.copy(alpha = 0.8f))
                     ) {
@@ -2932,28 +3051,68 @@ fun PlaylistDetailScreen(
             }
         } else {
             LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 82.dp)) {
-                items(songsInPlaylist) { song ->
+                items(songsInPlaylist, key = { it.id }) { song ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        SongListRowItem(
-                            song = song,
-                            isCurrent = viewModel.playerController.currentSong.value?.id == song.id,
-                            onRowClick = { onSongClick(song, songsInPlaylist) },
-                            onOptionClick = { onAddToPlaylist(song) },
-                            onFavToggle = { viewModel.toggleFavorite(song) }
-                        )
+                        Box(modifier = Modifier.weight(1f)) {
+                            SongListRowItem(
+                                song = song,
+                                isCurrent = currentSong?.id == song.id,
+                                onRowClick = { onSongClick(song, songsInPlaylist) },
+                                onOptionClick = { onAddToPlaylist(song) },
+                                onFavToggle = { viewModel.toggleFavorite(song) }
+                            )
+                        }
 
-                        IconButton(onClick = { viewModel.removeSongFromPlaylist(playlist.id, song.id) }) {
+                        IconButton(onClick = { songToRemove = song }) {
                             Icon(Icons.Default.RemoveCircleOutline, contentDescription = "Remove", tint = Color.Red.copy(alpha = 0.8f))
                         }
                     }
                 }
             }
         }
+    }
+
+    songToRemove?.let { target ->
+        AlertDialog(
+            onDismissRequest = { songToRemove = null },
+            title = { Text("Hapus dari Playlist", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Hapus \"${target.title}\" dari playlist \"${playlist.name}\"? Lagu tetap ada di pustaka lokal.",
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.removeSongFromPlaylist(playlist.id, target.id) { removed ->
+                            if (!removed) {
+                                Toast.makeText(
+                                    context,
+                                    "Gagal menghapus lagu dari playlist",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                        songToRemove = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.Red.copy(alpha = 0.8f))
+                ) {
+                    Text("Hapus", color = SoftWhite)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { songToRemove = null }) {
+                    Text("Batal", color = TextSecondary)
+                }
+            },
+            containerColor = SurfaceSlate
+        )
     }
 }
 
@@ -3247,8 +3406,13 @@ fun AddToPlaylistDialog(
 ) {
     val playlists by viewModel.allPlaylists.collectAsState()
     val context = LocalContext.current
+    // A fast double-tap launched two adds (and two toasts/dismissals)
+    // before the first result landed; ignore taps while one runs.
+    var addingPlaylistId by remember { mutableStateOf<Long?>(null) }
 
-    Dialog(onDismissRequest = onDismiss) {
+    // Not dismissible while the add runs: its late callback would
+    // otherwise close the next song's dialog.
+    Dialog(onDismissRequest = { if (addingPlaylistId == null) onDismiss() }) {
         Card(
             modifier = Modifier
                 .fillMaxWidth()
@@ -3295,11 +3459,12 @@ fun AddToPlaylistDialog(
                     )
                 } else {
                     LazyColumn(modifier = Modifier.heightIn(max = 240.dp)) {
-                        items(playlists) { plat ->
+                        items(playlists, key = { it.id }) { plat ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable {
+                                    .clickable(enabled = addingPlaylistId == null) {
+                                        addingPlaylistId = plat.id
                                         viewModel.addSongToPlaylist(plat.id, song.id) { added ->
                                             val message = when (added) {
                                                 true ->
@@ -3328,7 +3493,7 @@ fun AddToPlaylistDialog(
 
                 Spacer(modifier = Modifier.height(16.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = onDismiss) {
+                    TextButton(onClick = onDismiss, enabled = addingPlaylistId == null) {
                         Text("Batal", color = TextSecondary)
                     }
                 }
@@ -3910,6 +4075,38 @@ fun SettingsScreen(
     val onlineMode by viewModel.onlineMode.collectAsState()
     val onlineLoggedIn by viewModel.onlineLoggedIn.collectAsState()
     var showFolderBlacklistDialog by remember { mutableStateOf(false) }
+    var showLogoutConfirm by remember { mutableStateOf(false) }
+
+    // Logging out deletes the stored session and the WebView cookies;
+    // signing back in needs the password (and usually 2FA) again, so a
+    // stray tap on the settings row must not do it immediately.
+    if (showLogoutConfirm) {
+        AlertDialog(
+            onDismissRequest = { showLogoutConfirm = false },
+            title = { Text("Keluar dari YouTube Music?", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Sesi akun Google akan dihapus dari perangkat ini. " +
+                        "Untuk masuk lagi kamu perlu memasukkan kata sandi kembali.",
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showLogoutConfirm = false
+                    viewModel.logoutOnline()
+                }) {
+                    Text("Keluar", color = Color(0xFFF87171))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLogoutConfirm = false }) {
+                    Text("Batal", color = EmeraldGreen)
+                }
+            },
+            containerColor = SurfaceSlate
+        )
+    }
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
         // Header
@@ -3957,7 +4154,7 @@ fun SettingsScreen(
 
                 ListItem(
                     modifier = Modifier.clickable {
-                        if (onlineLoggedIn) viewModel.logoutOnline()
+                        if (onlineLoggedIn) showLogoutConfirm = true
                         else onNavigate(FloraScreen.ONLINE_LOGIN)
                     },
                     headlineContent = {

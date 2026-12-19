@@ -33,6 +33,7 @@ enum class LyricsVariant(
     LRCLIB_SYNCED("LRCLib", LyricsSyncKind.LINE, "lrclib-synced"),
     KUGOU_SYNCED("KuGou (Legato)", LyricsSyncKind.LINE, "legato-synced"),
     NETEASE_SYNCED("NetEase Cloud Music", LyricsSyncKind.LINE, "netease-synced"),
+    BETTERLYRICS_PLAIN("Better Lyrics", LyricsSyncKind.PLAIN, "bLyrics-plain"),
     UNISON_PLAIN("Unison", LyricsSyncKind.PLAIN, "unison-plain"),
     LRCLIB_PLAIN("LRCLib", LyricsSyncKind.PLAIN, "lrclib-plain"),
     NETEASE_PLAIN("NetEase Cloud Music", LyricsSyncKind.PLAIN, "netease-plain"),

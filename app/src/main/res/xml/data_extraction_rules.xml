@@ -1,12 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- flora_session.xml holds Google session cookies for online mode;
      exclude it from both cloud backup and device-to-device transfer.
-     Everything else keeps the default behaviour. -->
+     The login WebView's own cookie store (app_webview) is the same
+     session material and is excluded too. Everything else keeps the
+     default behaviour. -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="flora_session.xml"/>
+        <exclude domain="root" path="app_webview"/>
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="flora_session.xml"/>
+        <exclude domain="root" path="app_webview"/>
     </device-transfer>
 </data-extraction-rules>

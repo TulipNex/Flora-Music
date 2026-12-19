@@ -55,6 +55,13 @@ class MusicPlayerController(
                 .setDataSourceFactory(chunkedFactory)
         androidx.media3.exoplayer.ExoPlayer.Builder(appContext)
             .setMediaSourceFactory(mediaSourceFactory)
+            // Both default off in ExoPlayer: unplugging headphones
+            // blasted playback through the speaker instead of
+            // pausing, and network streams could stall when the
+            // CPU/Wi-Fi slept with the screen off (the WAKE_LOCK
+            // permission was already declared for this).
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(androidx.media3.common.C.WAKE_MODE_NETWORK)
             .build().apply {
             val audioAttributes = androidx.media3.common.AudioAttributes.Builder()
                 .setUsage(androidx.media3.common.C.USAGE_MEDIA)
@@ -194,6 +201,10 @@ class MusicPlayerController(
                     return
                 }
                 _isBuffering.value = false
+                // Playback is over until the user retries: leaving
+                // the intent set kept showing Pause for a dead song.
+                _playWhenReady.value = false
+                onlinePlayWhenReady = false
                 val causes = generateSequence(error as Throwable) { it.cause }
                     .map { "${it.javaClass.simpleName}: ${it.message}" }
                     .joinToString(" <- ")
@@ -207,7 +218,10 @@ class MusicPlayerController(
                 if (onlineMode && onlineResolveJob?.isActive == true) return
                 _isBuffering.value = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
-                    _duration.value = exoPlayer.duration.coerceAtLeast(0L)
+                    // TIME_UNSET (extractor could not determine the
+                    // length, e.g. some WebM streams) must not wipe
+                    // the catalog duration the UI slider relies on.
+                    if (exoPlayer.duration > 0) _duration.value = exoPlayer.duration
                 } else if (playbackState == Player.STATE_ENDED) {
                     // Nothing is pending anymore (an online auto-next
                     // sets the intent again in playOnlineAt).
@@ -238,7 +252,15 @@ class MusicPlayerController(
                     exoPlayer.pause()
                     _sleepTimerExpiredAndWaiting = false
                     _sleepTimerWaitUntilFinished = false
-                    return
+                    // Online the next song is not loaded yet, so
+                    // stopping here is what prevents the auto-next
+                    // below. Locally ExoPlayer already transitioned
+                    // to the next item: returning here left the
+                    // title/queue index on the finished song while
+                    // the next one sat loaded and paused, so fall
+                    // through to the local sync below (pause() above
+                    // keeps it from counting as a play).
+                    if (onlineMode) return
                 }
 
                 // Online queue: only the current item is loaded in ExoPlayer,
@@ -247,13 +269,8 @@ class MusicPlayerController(
                     val nextIndex = _currentIndex.value + 1
                     when {
                         _repeatMode.value == Player.REPEAT_MODE_ONE -> playOnlineAt(_currentIndex.value)
-                        _shuffleMode.value && _queue.value.size > 1 -> {
-                            var randomIndex = _currentIndex.value
-                            while (randomIndex == _currentIndex.value) {
-                                randomIndex = _queue.value.indices.random()
-                            }
-                            playOnlineAt(randomIndex)
-                        }
+                        _shuffleMode.value && _queue.value.size > 1 ->
+                            playOnlineShuffleNext()
                         nextIndex in _queue.value.indices -> playOnlineAt(nextIndex)
                         _repeatMode.value == Player.REPEAT_MODE_ALL && _queue.value.isNotEmpty() -> playOnlineAt(0)
                         else -> {
@@ -275,8 +292,21 @@ class MusicPlayerController(
                 if (index in _queue.value.indices) {
                     _currentIndex.value = index
                     _currentSong.value = _queue.value[index]
-                    _playbackPosition.value = 0L
-                    _duration.value = exoPlayer.duration.coerceAtLeast(0L)
+                    // Not always 0: an external seek to this item at
+                    // a position (paused) left the slider at 0:00
+                    // until playback resumed and the tracker ran.
+                    _playbackPosition.value =
+                        exoPlayer.currentPosition.coerceAtLeast(0L)
+                    // The catalog duration first: exoPlayer.duration
+                    // can still be the previous song's at transition
+                    // time. STATE_READY overwrites with the real one.
+                    _duration.value = if (_queue.value[index].duration > 0) {
+                        _queue.value[index].duration
+                    } else if (exoPlayer.duration > 0) {
+                        exoPlayer.duration
+                    } else {
+                        0L
+                    }
                     // isPlaying stays true across an automatic
                     // transition, so count the new song here.
                     if (exoPlayer.playWhenReady &&
@@ -313,7 +343,21 @@ class MusicPlayerController(
         }
     }
 
-        fun syncQueueFromExternal(playQueue: List<Song>, startIndex: Int) {
+    fun syncQueueFromExternal(playQueue: List<Song>, startIndex: Int) {
+        // An external controller (Assistant/Android Auto) setting a
+        // local queue supersedes online playback: without this, a
+        // stream still resolving landed on top of the external queue,
+        // and auto-next kept resolving online songs from it.
+        onlineMode = false
+        onlineResolveJob?.cancel()
+        onlineResolveJob = null
+        onlineShuffleHistory.clear()
+        _isBuffering.value = false
+        // Online playback forces shuffle/repeat off on the player;
+        // restore the user's local settings for this queue.
+        exoPlayer.shuffleModeEnabled = _shuffleMode.value
+        exoPlayer.repeatMode = _repeatMode.value
+        exoPlayer.setPlaybackSpeed(_playbackSpeed.value)
         _queue.value = playQueue
         _currentIndex.value = startIndex
         _currentSong.value = playQueue.getOrNull(startIndex)
@@ -334,6 +378,27 @@ class MusicPlayerController(
     private var onlineClientRotation = 0
     @Volatile
     private var chunkingEnabled = true
+    // Queue indices shuffle jumped away from, newest last. Local
+    // playback gets previous-in-shuffle-order from ExoPlayer; the
+    // online queue lives here, so without this Previous in shuffle
+    // went to index-1, a song that may never have played.
+    private val onlineShuffleHistory = ArrayDeque<Int>()
+
+    /** Shuffle jump to a random other queue entry, remembering
+     *  where it jumped from so Previous can return there. */
+    private fun playOnlineShuffleNext() {
+        if (_queue.value.size <= 1) return
+        var randomIndex = _currentIndex.value
+        while (randomIndex == _currentIndex.value) {
+            randomIndex = _queue.value.indices.random()
+        }
+        onlineShuffleHistory.addLast(_currentIndex.value)
+        // Session-scoped; bound it like the favorite cache.
+        while (onlineShuffleHistory.size > 512) {
+            onlineShuffleHistory.removeFirst()
+        }
+        playOnlineAt(randomIndex)
+    }
 
     private var lastCountedSongId: Long? = null
     private var lastCountedAtMs = 0L
@@ -351,10 +416,16 @@ class MusicPlayerController(
         scope.launch { repository.markSongPlayed(song.id) }
     }
 
-    fun playOnline(song: Song, playQueue: List<Song>) {
-        val songIndex = playQueue.indexOfFirst { it.id == song.id }
+    fun playOnline(song: Song, playQueue: List<Song>, index: Int = -1) {
+        // An explicit index keeps duplicate queue entries distinct
+        // (a playlist listing the same song twice): tapping the
+        // second copy must not jump back to the first.
+        val songIndex = if (playQueue.getOrNull(index)?.id == song.id) index
+            else playQueue.indexOfFirst { it.id == song.id }
         if (songIndex == -1) return
         onlineMode = true
+        // A fresh explicit pick starts a new shuffle context.
+        onlineShuffleHistory.clear()
         // An explicit tap always plays; next/previous/auto-next go
         // through playOnlineAt directly and preserve a paused state,
         // like local playback does.
@@ -367,6 +438,9 @@ class MusicPlayerController(
      *  interrupting the song that is already playing. */
     fun extendOnlineQueue(queue: List<Song>) {
         if (!onlineMode || queue.isEmpty()) return
+        // Indices shift with the replacement queue; remembered
+        // shuffle positions would point at other songs.
+        onlineShuffleHistory.clear()
         val currentId = _currentSong.value?.id
         _queue.value = queue
         val index = queue.indexOfFirst { it.id == currentId }
@@ -377,8 +451,57 @@ class MusicPlayerController(
             // user tapped did not carry.
             _currentSong.value = queue[index]
             if (_duration.value <= 0L) _duration.value = queue[index].duration
+            // The placeholder item loaded for the media session
+            // still carries the tapped card's metadata; refresh it
+            // with the merged copy. Only while resolving: once the
+            // stream item is loaded, replacing it would restart it.
+            if (onlineResolveJob?.isActive == true) {
+                exoPlayer.setMediaItem(onlineMediaItem(queue[index], null))
+            }
         }
     }
+
+    /** Media item for an online song; [url] is null while the stream
+     *  is still resolving. Loading this placeholder as soon as a song
+     *  is picked keeps the media session (lock screen, Bluetooth,
+     *  Android Auto) showing the incoming song instead of the previous
+     *  one for the whole resolve, and stops the previous song's audio
+     *  from playing under the new title. It must never be prepared:
+     *  every play/prepare/seek path below checks hasPlayableItem(). */
+    private fun onlineMediaItem(song: Song, url: String?): MediaItem {
+        val metadata = androidx.media3.common.MediaMetadata.Builder()
+            .setTitle(song.title)
+            .setArtist(song.artist)
+            .setAlbumTitle(song.album)
+            .setIsPlayable(true)
+            .apply {
+                if (song.duration > 0) setDurationMs(song.duration)
+                song.customCoverUri?.takeIf { it.startsWith("http") }
+                    ?.let { setArtworkUri(Uri.parse(it)) }
+            }
+            .build()
+        return MediaItem.Builder()
+            .setMediaId(song.id.toString())
+            .apply { if (url != null) setUri(Uri.parse(url)) }
+            .setMediaMetadata(metadata)
+            .build()
+    }
+
+    /** False for the metadata-only placeholder (and an empty player):
+     *  preparing or seeking it would fail instead of re-resolving. */
+    private fun hasPlayableItem(): Boolean =
+        exoPlayer.currentMediaItem?.localConfiguration != null
+
+    val isResolvingOnline: Boolean
+        get() = onlineMode && onlineResolveJob?.isActive == true
+
+    /** The loaded item is the metadata-only placeholder (resolving,
+     *  or left by a failed/stopped resolve): ExoPlayer reports
+     *  position 0 and no duration for it, so the media session must
+     *  read the pending position / catalog duration instead. */
+    val isOnlinePlaceholder: Boolean
+        get() = onlineMode && _currentSong.value != null &&
+            !hasPlayableItem()
 
     private fun playOnlineAt(index: Int, resumeAtMs: Long = 0L, isRecovery: Boolean = false) {
         val song = _queue.value.getOrNull(index) ?: return
@@ -412,23 +535,7 @@ class MusicPlayerController(
                 ensureActive()
                 if (_currentSong.value?.id != song.id) return@launch
                 httpFactory.setUserAgent(stream.userAgent)
-                val metadata = androidx.media3.common.MediaMetadata.Builder()
-                    .setTitle(song.title)
-                    .setArtist(song.artist)
-                    .setAlbumTitle(song.album)
-                    .setIsPlayable(true)
-                    .apply {
-                        song.customCoverUri?.takeIf { it.startsWith("http") }
-                            ?.let { setArtworkUri(Uri.parse(it)) }
-                    }
-                    .build()
-                exoPlayer.setMediaItem(
-                    MediaItem.Builder()
-                        .setMediaId(song.id.toString())
-                        .setUri(Uri.parse(url))
-                        .setMediaMetadata(metadata)
-                        .build()
-                )
+                exoPlayer.setMediaItem(onlineMediaItem(song, url))
                 exoPlayer.prepare()
                 if (onlinePendingSeekMs > 0) exoPlayer.seekTo(onlinePendingSeekMs)
                 if (onlinePlayWhenReady) exoPlayer.play() else exoPlayer.pause()
@@ -446,13 +553,22 @@ class MusicPlayerController(
                 _isBuffering.value = false
                 _playWhenReady.value = false
                 onlinePlayWhenReady = false
-                // Drop the previous song's item: otherwise its audio
-                // keeps playing under this song's title, and pressing
-                // play would resume it instead of retrying this song.
-                exoPlayer.clearMediaItems()
+                // Keep the placeholder item: the session keeps
+                // showing this song, and play/prepare/seek recognise
+                // it (hasPlayableItem) and re-resolve instead of
+                // preparing an item with no URI. The previous song's
+                // item was already replaced when the resolve started,
+                // so its audio cannot resume under this title.
                 _playbackError.value = "Gagal memutar lagu online: ${e.message}"
             }
         }
+        // Load the placeholder now that the resolve job is active
+        // (the player listeners above ignore the old item's events
+        // only while it is), and bring the service up so the
+        // notification/session show this song buffering right away
+        // instead of after the resolve — or never, if it fails.
+        exoPlayer.setMediaItem(onlineMediaItem(song, null))
+        startPlaybackService()
     }
 
     /** Plays the queue entry at [index]. Unlike play(song, queue),
@@ -462,6 +578,7 @@ class MusicPlayerController(
         val song = _queue.value.getOrNull(index) ?: return
         if (onlineMode) {
             onlinePlayWhenReady = true
+            onlineShuffleHistory.clear()
             playOnlineAt(index)
             return
         }
@@ -497,14 +614,22 @@ class MusicPlayerController(
                 .setAlbumTitle(s.album)
                 .setIsPlayable(true)
 
+            // Artwork data rides in the media-session binder
+            // transaction for every queued song: embedding each
+            // cover unbounded (a favorites/playlist queue can hold
+            // hundreds of multi-MB covers) blew up memory and the
+            // transaction. Cap it like the external-items path in
+            // MusicService; remote/content covers go by URI.
             if (!s.customCoverUri.isNullOrEmpty()) {
                 try {
                     val uri = Uri.parse(s.customCoverUri)
-                    if (s.customCoverUri.startsWith("content://")) {
+                    if (s.customCoverUri.startsWith("content://") ||
+                        s.customCoverUri.startsWith("http")
+                    ) {
                         metadataBuilder.setArtworkUri(uri)
                     } else {
                         val file = java.io.File(uri.path ?: s.customCoverUri)
-                        if (file.exists()) {
+                        if (file.exists() && file.length() in 1..1_048_576L) {
                             metadataBuilder.setArtworkData(file.readBytes(), androidx.media3.common.MediaMetadata.PICTURE_TYPE_FRONT_COVER)
                         }
                     }
@@ -513,7 +638,9 @@ class MusicPlayerController(
                 }
             } else {
                 val cachedFile = com.example.utils.ArtworkCacheManager.getCachedFile(context, s.path)
-                if (cachedFile != null && cachedFile.exists()) {
+                if (cachedFile != null && cachedFile.exists() &&
+                    cachedFile.length() in 1..1_048_576L
+                ) {
                     try {
                         metadataBuilder.setArtworkData(cachedFile.readBytes(), androidx.media3.common.MediaMetadata.PICTURE_TYPE_FRONT_COVER)
                     } catch (e: Exception) {
@@ -563,14 +690,90 @@ class MusicPlayerController(
             exoPlayer.pause()
             return
         }
+        resumePlayback()
+    }
+
+    /** Explicit play from an external controller (headset, Bluetooth,
+     *  lock-screen/session controls). Those commands used to reach
+     *  ExoPlayer directly, bypassing the pending-intent and
+     *  re-resolve logic: pausing during a resolve was ignored, and
+     *  play after a final error retried the dead stream URL. */
+    fun playFromExternal() {
+        if (onlineMode && onlineResolveJob?.isActive == true) {
+            onlinePlayWhenReady = true
+            _playWhenReady.value = true
+            return
+        }
+        resumePlayback()
+    }
+
+    fun pauseFromExternal() {
+        if (onlineMode && onlineResolveJob?.isActive == true) {
+            onlinePlayWhenReady = false
+            _playWhenReady.value = false
+        }
+        exoPlayer.pause()
+    }
+
+    fun prepareFromExternal() {
+        // A resolve is already running; preparing the placeholder
+        // item (no URI) would only error it.
+        if (isResolvingOnline) return
+        // prepare() after an online error would reload the same
+        // expired URL, and on the placeholder left by a failed
+        // resolve it has nothing to load: resolve fresh instead
+        // (intent stays as-is, so a following play() still decides
+        // playback).
+        if (onlineMode && (exoPlayer.playerError != null || !hasPlayableItem()) &&
+            _currentIndex.value in _queue.value.indices
+        ) {
+            playOnlineAt(
+                _currentIndex.value,
+                if (exoPlayer.playerError != null) {
+                    exoPlayer.currentPosition.coerceAtLeast(0L)
+                } else {
+                    onlinePendingSeekMs
+                }
+            )
+            return
+        }
+        exoPlayer.prepare()
+    }
+
+    val isOnlineMode: Boolean get() = onlineMode
+
+    private fun resumePlayback() {
         val song = _currentSong.value
         val q = _queue.value
+        // After a final online error the dead item stays loaded:
+        // plain prepare()+play() retries the expired URL and fails
+        // again without ever re-resolving. Resolve fresh, resuming
+        // where playback stopped.
+        if (onlineMode && (exoPlayer.playerError != null || !hasPlayableItem()) &&
+            _currentIndex.value in q.indices
+        ) {
+            onlinePlayWhenReady = true
+            playOnlineAt(
+                _currentIndex.value,
+                if (exoPlayer.playerError != null) {
+                    exoPlayer.currentPosition.coerceAtLeast(0L)
+                } else {
+                    // Placeholder from a failed/stopped resolve: the
+                    // player's position is 0, the pending seek is
+                    // where playback should resume.
+                    onlinePendingSeekMs
+                }
+            )
+            return
+        }
         if (exoPlayer.mediaItemCount == 0 && song != null && q.isNotEmpty()) {
             // Retry at the current index, not the first queue entry
-            // with this id: duplicates must stay distinct.
+            // with this id: duplicates must stay distinct. Keep the
+            // pending position too: a resolve that failed mid-song
+            // (recovery resume) used to retry from 0:00.
             if (onlineMode && _currentIndex.value in q.indices) {
                 onlinePlayWhenReady = true
-                playOnlineAt(_currentIndex.value)
+                playOnlineAt(_currentIndex.value, onlinePendingSeekMs)
             } else if (onlineMode) playOnline(song, q) else play(song, q)
             return
         }
@@ -593,16 +796,16 @@ class MusicPlayerController(
         _playWhenReady.value = false
         _isBuffering.value = false
         exoPlayer.pause()
+        // A resolve in flight leaves its metadata placeholder
+        // loaded: it cannot play, resume/seek re-resolve through
+        // the pending-position path, and the session keeps showing
+        // this song instead of going blank.
     }
 
     fun next() {
         if (onlineMode) {
             if (_shuffleMode.value && _queue.value.size > 1) {
-                var nextIndex = _currentIndex.value
-                while (nextIndex == _currentIndex.value) {
-                    nextIndex = _queue.value.indices.random()
-                }
-                playOnlineAt(nextIndex)
+                playOnlineShuffleNext()
                 return
             }
             val nextIndex = _currentIndex.value + 1
@@ -619,32 +822,58 @@ class MusicPlayerController(
 
     fun previous() {
         if (onlineMode) {
+            // In shuffle, Previous returns to the song shuffle
+            // actually came from, not index-1.
+            val shufflePrevIndex = if (_shuffleMode.value) {
+                onlineShuffleHistory.lastOrNull()
+                    ?.takeIf { it in _queue.value.indices }
+            } else {
+                null
+            }
             if (onlineResolveJob?.isActive == true) {
                 // Position still belongs to the previous song.
-                val prevIndex = _currentIndex.value - 1
-                if (prevIndex in _queue.value.indices) playOnlineAt(prevIndex)
-                else onlinePendingSeekMs = 0L
+                val prevIndex = shufflePrevIndex ?: _currentIndex.value - 1
+                if (prevIndex in _queue.value.indices) {
+                    if (shufflePrevIndex != null) {
+                        onlineShuffleHistory.removeLast()
+                    }
+                    playOnlineAt(prevIndex)
+                } else onlinePendingSeekMs = 0L
                 return
             }
-            if (exoPlayer.currentPosition > 3000) {
-                exoPlayer.seekTo(0L)
+            // seekTo() (not exoPlayer.seekTo) so the position flow
+            // updates too: the tracker only runs while playing, so
+            // restarting a paused song left the slider at the old
+            // position. A placeholder item (failed resolve) has no
+            // position of its own; restart means pending seek 0.
+            if (hasPlayableItem() && exoPlayer.currentPosition > 3000) {
+                seekTo(0L)
             } else {
-                val prevIndex = _currentIndex.value - 1
-                if (prevIndex in _queue.value.indices) playOnlineAt(prevIndex) else exoPlayer.seekTo(0L)
+                val prevIndex = shufflePrevIndex ?: _currentIndex.value - 1
+                if (prevIndex in _queue.value.indices) {
+                    if (shufflePrevIndex != null) {
+                        onlineShuffleHistory.removeLast()
+                    }
+                    playOnlineAt(prevIndex)
+                } else seekTo(0L)
             }
             return
         }
         if (exoPlayer.hasPreviousMediaItem()) {
             exoPlayer.seekToPreviousMediaItem()
         } else {
-            exoPlayer.seekTo(0L)
+            seekTo(0L)
         }
     }
 
     fun seekTo(positionMs: Long) {
-        if (onlineMode && onlineResolveJob?.isActive == true) {
-            // The loaded item is still the previous song; remember the
-            // target and apply it once the new stream is ready.
+        if (onlineMode &&
+            (onlineResolveJob?.isActive == true || !hasPlayableItem())
+        ) {
+            // The loaded item is the metadata placeholder (resolving,
+            // or left by a failed resolve); remember the target
+            // and apply it once the new stream is ready / retried,
+            // instead of seeking a dead item and retrying from 0:00.
             onlinePendingSeekMs = positionMs
             _playbackPosition.value = positionMs
             return
@@ -661,15 +890,56 @@ class MusicPlayerController(
     }
 
     fun toggleRepeatMode() {
-        val nextMode = when (_repeatMode.value) {
-            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ONE
-            Player.REPEAT_MODE_ONE -> Player.REPEAT_MODE_ALL
-            else -> Player.REPEAT_MODE_OFF
-        }
-        _repeatMode.value = nextMode
+        setRepeatMode(
+            when (_repeatMode.value) {
+                Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ONE
+                Player.REPEAT_MODE_ONE -> Player.REPEAT_MODE_ALL
+                else -> Player.REPEAT_MODE_OFF
+            }
+        )
+    }
+
+    /** Also the entry point for external controllers (Android Auto,
+     *  session repeat button): setting repeat on ExoPlayer directly
+     *  looped the single loaded online item forever and left the
+     *  UI/session repeat state out of sync. */
+    fun setRepeatMode(mode: Int) {
+        _repeatMode.value = mode
         // Online repeat is handled by the controller on track end;
         // ExoPlayer repeat would loop the single loaded item forever.
-        exoPlayer.repeatMode = if (onlineMode) Player.REPEAT_MODE_OFF else nextMode
+        exoPlayer.repeatMode = if (onlineMode) Player.REPEAT_MODE_OFF else mode
+    }
+
+    /** External seek-back/forward: while a stream resolves (or after
+     *  a failed/stopped resolve cleared the item) the player's
+     *  position still belongs to the previous song, so the target
+     *  must be derived from the pending position instead. */
+    fun seekBackFromExternal() {
+        // Through seekTo() even when loaded: exoPlayer.seekBack()
+        // alone left the position flow stale while paused (the
+        // tracker only runs while playing). While resolving / on
+        // the placeholder, _playbackPosition is the pending target.
+        val base = if (isResolvingOnline ||
+            (onlineMode && !hasPlayableItem())
+        ) {
+            _playbackPosition.value
+        } else {
+            exoPlayer.currentPosition
+        }
+        seekTo((base - exoPlayer.seekBackIncrement).coerceAtLeast(0L))
+    }
+
+    fun seekForwardFromExternal() {
+        val base = if (isResolvingOnline ||
+            (onlineMode && !hasPlayableItem())
+        ) {
+            _playbackPosition.value
+        } else {
+            exoPlayer.currentPosition
+        }
+        var target = base + exoPlayer.seekForwardIncrement
+        if (_duration.value > 0) target = minOf(target, _duration.value)
+        seekTo(target)
     }
 
     fun setPlaybackSpeed(speed: Float) {
@@ -732,6 +1002,53 @@ class MusicPlayerController(
         refreshSongs(listOf(updatedSong))
     }
 
+    // Last local favorite state set by a toggle, shared by the UI
+    // toggle and the notification toggle. Each used to track (or not
+    // track) its own pending state, so alternating taps between
+    // player and notification derived the next state from a stale
+    // snapshot and toggled to the same state twice. The entry is
+    // kept after the DB write lands, not cleared: Room's flow (and
+    // the list row the next tap reads) can lag the completed write,
+    // so a fast third tap still derived from the pre-toggle snapshot
+    // once the pending entry was gone. The path rides along so a
+    // MediaStore id reused by a different file does not inherit the
+    // old song's heart. Concurrent map: refreshSongs is also called
+    // from IO threads (scan/metadata edit).
+    private val pendingFavoriteStates =
+        java.util.concurrent.ConcurrentHashMap<Long, Pair<Boolean, String>>()
+
+    fun pendingFavoriteState(song: Song): Boolean? =
+        pendingFavoriteStates[song.id]
+            ?.takeIf { it.second == song.path }?.first
+
+    fun notePendingFavorite(song: Song, isFavorite: Boolean) {
+        // Session-scoped cache; bound it rather than grow per song
+        // ever toggled. Dropping entries only reopens the stale-row
+        // window for those songs.
+        if (pendingFavoriteStates.size >= 1024 &&
+            !pendingFavoriteStates.containsKey(song.id)
+        ) {
+            pendingFavoriteStates.clear()
+        }
+        pendingFavoriteStates[song.id] = isFavorite to song.path
+    }
+
+    /** A failed write rolls the remembered state back, unless a
+     *  newer toggle superseded it meanwhile. */
+    fun rollbackPendingFavorite(song: Song, failedState: Boolean, authoritative: Boolean) {
+        pendingFavoriteStates.replace(
+            song.id, failedState to song.path, authoritative to song.path
+        )
+    }
+
+    fun forgetFavoriteState(songId: Long) {
+        pendingFavoriteStates.remove(songId)
+    }
+
+    fun forgetAllFavoriteStates() {
+        pendingFavoriteStates.clear()
+    }
+
     /** Favorite flag only, on the existing current/queue snapshots.
      *  Replacing them with the caller's copy could resurrect stale
      *  metadata from an old list row. */
@@ -749,7 +1066,22 @@ class MusicPlayerController(
     // so next/previous/repeat never restore an outdated copy.
     fun refreshSongs(updatedSongs: List<Song>) {
         if (updatedSongs.isEmpty()) return
-        val updates = updatedSongs.associateBy { it.id }
+        // A scan/metadata refresh read before a favorite write landed
+        // must not flip the heart back to the pre-toggle state; the
+        // write itself never re-updates these snapshots afterwards.
+        val updates = updatedSongs.associateBy({ it.id }) { song ->
+            val pending = pendingFavoriteStates[song.id]
+            when {
+                pending == null -> song
+                // Id reused by another file: the remembered heart
+                // belongs to the vanished song, not this one.
+                pending.second != song.path -> {
+                    pendingFavoriteStates.remove(song.id, pending)
+                    song
+                }
+                else -> song.copy(isFavorite = pending.first)
+            }
+        }
         _currentSong.update { current -> current?.let { updates[it.id] ?: it } }
         _queue.update { queue ->
             if (queue.none { updates.containsKey(it.id) }) queue

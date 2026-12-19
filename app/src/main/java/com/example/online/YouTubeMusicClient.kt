@@ -3,14 +3,21 @@ package com.example.online
 import com.example.domain.model.Song
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Response
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Minimal InnerTube client for Flora's online mode.
@@ -54,22 +61,81 @@ object YouTubeMusicClient {
     // WebView, set by the app after login / on startup. Never logged.
     @Volatile
     var sessionCookies: String? = null
+        private set
 
-    /** A session is only usable with a non-empty SAPISID value; anything
-     *  else (blank value, truncated or stale cookie string) must fall
-     *  back to anonymous requests instead of replacing them with a
-     *  broken Cookie header. */
-    fun hasUsableSession(cookies: String?): Boolean = sapisidOf(cookies) != null
+    /** Which signed-in account the session belongs to (the page's
+     *  SESSION_INDEX), sent as X-Goog-AuthUser. Always sending 0 made
+     *  requests for a second/brand account act on the first account. */
+    @Volatile
+    var sessionAuthUser: Int = 0
+        private set
 
-    private fun sapisidOf(cookies: String?): String? {
-        if (cookies.isNullOrBlank()) return null
-        val parts = cookies.split(";").map { it.trim() }
-        // Prefer __Secure-3PAPISID, but an empty one must not shadow a
-        // valid SAPISID (hashing an empty value always fails auth).
-        return listOf("__Secure-3PAPISID=", "SAPISID=").firstNotNullOfOrNull { prefix ->
-            parts.firstOrNull { it.startsWith(prefix) }
-                ?.substringAfter("=")?.takeIf { it.isNotBlank() }
+    // Cookies and authUser change together under this lock and are
+    // read together in sessionHeaders(): two separate volatile writes
+    // let a request landing between them pair one account's cookies
+    // with the other account's X-Goog-AuthUser.
+    private val sessionLock = Any()
+
+    /** Returns the sanitized cookie string actually kept, so the
+     *  caller can persist exactly what requests will send (the raw
+     *  WebView jar string can carry empty duplicate copies). */
+    fun setSession(cookies: String?, authUser: Int): String? =
+        synchronized(sessionLock) {
+            sessionCookies = cookies?.let { sanitizeCookies(it) }
+            sessionAuthUser = authUser
+            sessionCookies
         }
+
+    /** The WebView jar can return the same cookie name twice (set for
+     *  different paths/domains), once empty. Sending both lets the
+     *  server pick the empty copy while the SAPISIDHASH is computed
+     *  from the valid one, so signed-in requests fail as if logged
+     *  out. Keep one copy per name: the first non-empty value, which
+     *  is also the one cookieValue() hashes. */
+    private fun sanitizeCookies(cookies: String): String {
+        val seen = mutableSetOf<String>()
+        val kept = mutableListOf<String>()
+        val parts = cookies.split(";").map { it.trim() }
+            .filter { it.contains("=") }
+        // Non-empty copies first so they win their name, then the
+        // rest; original order is otherwise preserved per group.
+        for (part in parts.filter { it.substringAfter("=").isNotBlank() } +
+            parts.filter { it.substringAfter("=").isBlank() }) {
+            if (seen.add(part.substringBefore("="))) kept.add(part)
+        }
+        return kept.joinToString("; ")
+    }
+
+    // Each authorization scheme hashes its own cookie: SAPISIDHASH is
+    // computed from SAPISID, SAPISID1PHASH from __Secure-1PAPISID and
+    // SAPISID3PHASH from __Secure-3PAPISID. Hashing the 3P value under
+    // the SAPISIDHASH name (the old code preferred that cookie) never
+    // matches what the server recomputes, so signed-in requests were
+    // rejected as unauthenticated.
+    private val authCookies = listOf(
+        "SAPISIDHASH" to "SAPISID",
+        "SAPISID1PHASH" to "__Secure-1PAPISID",
+        "SAPISID3PHASH" to "__Secure-3PAPISID"
+    )
+
+    /** A session is only usable with a non-empty auth cookie value;
+     *  anything else (blank value, truncated or stale cookie string)
+     *  must fall back to anonymous requests instead of replacing them
+     *  with a broken Cookie header. */
+    fun hasUsableSession(cookies: String?): Boolean =
+        authCookies.any { (_, name) -> cookieValue(cookies, name) != null }
+
+    private fun cookieValue(cookies: String?, name: String): String? {
+        if (cookies.isNullOrBlank()) return null
+        val prefix = "$name="
+        // The same name can appear twice (different paths/domains in
+        // the WebView jar); an empty first copy must not shadow the
+        // usable one behind it.
+        return cookies.split(";").map { it.trim() }
+            .filter { it.startsWith(prefix) }
+            .firstNotNullOfOrNull {
+                it.substringAfter("=").takeIf { value -> value.isNotBlank() }
+            }
     }
 
     fun cookieHeader(): String? = sessionCookies?.takeIf { hasUsableSession(it) }
@@ -78,11 +144,19 @@ object YouTubeMusicClient {
      *  them separately lets a login/logout landing between the two reads
      *  pair one account's cookies with another's SAPISIDHASH, which the
      *  server rejects. */
-    data class SessionHeaders(val cookie: String?, val authorization: String?)
+    data class SessionHeaders(
+        val cookie: String?,
+        val authorization: String?,
+        val authUser: Int
+    )
 
-    fun sessionHeaders(): SessionHeaders {
+    fun sessionHeaders(): SessionHeaders = synchronized(sessionLock) {
         val cookies = sessionCookies?.takeIf { hasUsableSession(it) }
-        return SessionHeaders(cookies, cookies?.let { authorizationHeader(it) })
+        SessionHeaders(
+            cookies,
+            cookies?.let { authorizationHeader(it) },
+            if (cookies == null) 0 else sessionAuthUser
+        )
     }
 
     /** Called (on a background thread) with the exact cookie string a
@@ -101,12 +175,15 @@ object YouTubeMusicClient {
     fun authorizationHeader(): String? = sessionCookies?.let { authorizationHeader(it) }
 
     private fun authorizationHeader(cookies: String): String? {
-        val sapisid = sapisidOf(cookies) ?: return null
         val timestamp = System.currentTimeMillis() / 1000
-        val hash = java.security.MessageDigest.getInstance("SHA-1")
-            .digest("$timestamp $sapisid https://music.youtube.com".toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        return "SAPISIDHASH ${timestamp}_$hash"
+        val parts = authCookies.mapNotNull { (scheme, name) ->
+            val value = cookieValue(cookies, name) ?: return@mapNotNull null
+            val hash = java.security.MessageDigest.getInstance("SHA-1")
+                .digest("$timestamp $value https://music.youtube.com".toByteArray())
+                .joinToString("") { "%02x".format(it) }
+            "$scheme ${timestamp}_$hash"
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" ")
     }
 
     /** Parses one musicResponsiveListItemRenderer into a [Song], if it is one. */
@@ -141,20 +218,56 @@ object YouTubeMusicClient {
             // Same auth-user header the browse requests send; search
             // previously omitted it, so signed-in search could be
             // treated as a different (or no) account than home.
-            builder.header("X-Goog-AuthUser", "0")
+            builder.header("X-Goog-AuthUser", session.authUser.toString())
         }
         val request = builder.build()
-        val text = http.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                notifyIfUnauthorized(resp.code, session.cookie)
-                throw IllegalStateException("Pencarian gagal (HTTP ${resp.code})")
-            }
-            resp.body?.string() ?: throw IllegalStateException("Respons kosong")
+        // Cancellable enqueue like the browse side: a superseded or
+        // cleared search must release its socket immediately instead
+        // of blocking until the read timeout.
+        val text = suspendCancellableCoroutine { cont ->
+            val call = http.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, resp: Response) {
+                    val result = runCatching {
+                        resp.use {
+                            if (!it.isSuccessful) {
+                                notifyIfUnauthorized(it.code, session.cookie)
+                                throw IllegalStateException(
+                                    "Pencarian gagal (HTTP ${it.code})"
+                                )
+                            }
+                            it.body?.string()
+                                ?: throw IllegalStateException("Respons kosong")
+                        }
+                    }
+                    if (cont.isActive) {
+                        result.fold(
+                            onSuccess = { cont.resume(it) },
+                            onFailure = { cont.resumeWithException(it) }
+                        )
+                    }
+                }
+            })
         }
         parseSearchResults(JSONObject(text))
     }
 
-    data class StreamInfo(val url: String, val userAgent: String, val itag: Int)
+    data class StreamInfo(
+        val url: String,
+        val userAgent: String,
+        val itag: Int,
+        val mimeType: String = "",
+        // The same itag can be a DRC variant or a plain encode with
+        // different bytes; the downloader compares these after a
+        // 403 re-resolve so it never splices two encodes together.
+        val isDrc: Boolean = false,
+        val contentLength: Long = -1L
+    )
 
     /** Resolves a playable audio stream for [videoId], with the
      *  User-Agent of the client that obtained it (googlevideo URLs are
@@ -217,7 +330,7 @@ object YouTubeMusicClient {
         )
     )
 
-    private fun playerStream(videoId: String, client: PlayerClient): StreamInfo {
+    private suspend fun playerStream(videoId: String, client: PlayerClient): StreamInfo {
         val clientJson = JSONObject().apply {
             put("clientName", client.name)
             put("clientVersion", client.version)
@@ -240,9 +353,37 @@ object YouTubeMusicClient {
             .header("Origin", "https://www.youtube.com")
             .post(body.toString().toRequestBody(jsonType))
             .build()
-        val text = http.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("Player gagal (HTTP ${resp.code})")
-            resp.body?.string() ?: throw IllegalStateException("Respons kosong")
+        // Cancellable enqueue like search/browse: execute() blocked
+        // ignoring coroutine cancellation, so changing song, Stop or
+        // cancelling a download during a slow resolve kept the
+        // request (up to connect+read timeout per client) alive for
+        // a song nobody wants anymore.
+        val text = suspendCancellableCoroutine { cont ->
+            val call = http.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, resp: Response) {
+                    val result = runCatching {
+                        resp.use {
+                            if (!it.isSuccessful) {
+                                throw IllegalStateException("Player gagal (HTTP ${it.code})")
+                            }
+                            it.body?.string()
+                                ?: throw IllegalStateException("Respons kosong")
+                        }
+                    }
+                    if (cont.isActive) {
+                        result.fold(
+                            onSuccess = { cont.resume(it) },
+                            onFailure = { cont.resumeWithException(it) }
+                        )
+                    }
+                }
+            })
         }
         val root = JSONObject(text)
         val status = root.optJSONObject("playabilityStatus")
@@ -251,18 +392,42 @@ object YouTubeMusicClient {
         }
         val formats = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
             ?: throw IllegalStateException("Stream tidak tersedia")
+        val audio = (0 until formats.length())
+            .mapNotNull { formats.optJSONObject(it) }
+            .filter {
+                it.optString("mimeType").startsWith("audio/") &&
+                    it.optString("url").isNotBlank()
+            }
+        fun info(f: JSONObject) = StreamInfo(
+            f.optString("url"), client.userAgent,
+            f.optInt("itag"), f.optString("mimeType"),
+            f.optBoolean("isDrc"),
+            f.optString("contentLength").toLongOrNull() ?: -1L
+        )
         // Prefer AAC 140: Opus-in-WebM (251) fails to decode on some
-        // Android devices through Media3, AAC plays everywhere.
-        for (itag in intArrayOf(140, 251, 139)) {
-            for (i in 0 until formats.length()) {
-                val f = formats.optJSONObject(i) ?: continue
-                if (f.optInt("itag") == itag) {
-                    val url = f.optString("url")
-                    if (url.isNotBlank()) return StreamInfo(url, client.userAgent, itag)
-                }
+        // Android devices through Media3, AAC plays everywhere. The
+        // same itag can appear twice, once as a DRC (dynamic range
+        // compression) variant; the plain encode wins over a DRC one
+        // of any preferred itag.
+        for (drc in booleanArrayOf(false, true)) {
+            for (itag in intArrayOf(140, 251, 139)) {
+                audio.firstOrNull {
+                    it.optInt("itag") == itag && it.optBoolean("isDrc") == drc
+                }?.let { return info(it) }
             }
         }
-        throw IllegalStateException("Stream audio tidak ditemukan")
+        // Some songs/clients offer none of those itags (only 249/250
+        // Opus, 141 AAC, ...): any playable audio format beats
+        // failing the song outright. AAC first for the decode reason
+        // above, then highest bitrate, plain before DRC.
+        val fallback = audio.sortedWith(
+            compareBy<JSONObject> { it.optBoolean("isDrc") }
+                .thenByDescending { it.optString("mimeType").contains("mp4a") }
+                .thenByDescending {
+                    maxOf(it.optInt("bitrate"), it.optInt("averageBitrate"))
+                }
+        ).firstOrNull() ?: throw IllegalStateException("Stream audio tidak ditemukan")
+        return info(fallback)
     }
 
     private fun parseSearchResults(root: JSONObject): List<Song> {
@@ -310,37 +475,55 @@ object YouTubeMusicClient {
         var album = ""
         var durationMs = 0L
         if (columns.length() > 1) {
-            val runs = runsOf(columns.optJSONObject(1))
-            if (runs != null) {
-                // Identify runs by their navigation endpoint: artist runs
-                // browse to a UC… channel, album runs to an MPRE… page.
-                // This survives multi-artist lines and "views" text that
-                // positional parsing misread as the album.
-                val artists = mutableListOf<String>()
+            // Identify runs by their navigation endpoint: artist runs
+            // browse to a UC… channel, album runs to an MPRE… page.
+            // This survives multi-artist lines and "views" text that
+            // positional parsing misread as the album. Scan every
+            // column past the title, not just the first: search rows
+            // pack artist/album/duration into one column, but playlist
+            // rows put the album in its own column and artist-page
+            // top songs put views and album in separate columns after
+            // the artist — reading one column lost the album for
+            // nearly every playlist/artist-page song.
+            val artists = mutableListOf<String>()
+            for (c in 1 until columns.length()) {
+                val runs = runsOf(columns.optJSONObject(c)) ?: continue
                 for (i in 0 until runs.length()) {
                     val run = runs.optJSONObject(i) ?: continue
                     val text = run.optString("text").trim()
                     if (text.isEmpty() || text == "•" || text == "·") continue
-                    if (text.matches(Regex("""\d+:\d{2}(:\d{2})?"""))) {
-                        durationMs = parseDuration(text)
+                    if (text.matches(Regex("""\d+[:.]\d{2}([:.]\d{2})?"""))) {
+                        if (durationMs == 0L) durationMs = parseDuration(text)
                         continue
                     }
                     val browseId = run.optJSONObject("navigationEndpoint")
                         ?.optJSONObject("browseEndpoint")?.optString("browseId") ?: ""
                     when {
-                        browseId.startsWith("UC") -> artists.add(text)
+                        browseId.startsWith("UC") ->
+                            if (text !in artists) artists.add(text)
                         browseId.startsWith("MPRE") -> if (album.isEmpty()) album = text
                     }
                 }
-                if (artists.isNotEmpty()) {
-                    artist = artists.joinToString(", ")
-                } else {
-                    // Fallback: positional, skipping type labels.
+            }
+            if (artists.isNotEmpty()) {
+                artist = artists.joinToString(", ")
+            } else {
+                // Fallback: positional on the subtitle column, skipping
+                // type labels and view counts.
+                val runs = runsOf(columns.optJSONObject(1))
+                if (runs != null) {
                     val texts = (0 until runs.length()).mapNotNull {
                         runs.optJSONObject(it)?.optString("text")?.trim()
                             ?.takeIf { t -> t.isNotEmpty() && t != "•" && t != "·" }
-                    }.filter { !it.matches(Regex("""\d+:\d{2}(:\d{2})?""")) }
-                        .filter { !it.equals("Lagu", true) && !it.equals("Song", true) }
+                    }.filter { !it.matches(Regex("""\d+[:.]\d{2}([:.]\d{2})?""")) }
+                        .filter {
+                            !it.equals("Lagu", true) && !it.equals("Song", true) &&
+                                !it.equals("Video", true)
+                        }
+                        .filter {
+                            !it.contains("pemutaran") && !it.contains("ditonton") &&
+                                !it.contains("audiens")
+                        }
                     if (texts.isNotEmpty()) artist = texts[0]
                     if (texts.size > 1 && album.isEmpty()) album = texts[1]
                 }
@@ -360,7 +543,7 @@ object YouTubeMusicClient {
                 val text = (0 until fixedRuns.length())
                     .mapNotNull { fixedRuns.optJSONObject(it)?.optString("text") }
                     .joinToString("").trim()
-                if (text.matches(Regex("""\d+:\d{2}(:\d{2})?"""))) {
+                if (text.matches(Regex("""\d+[:.]\d{2}([:.]\d{2})?"""))) {
                     durationMs = parseDuration(text)
                 }
             }
@@ -403,7 +586,10 @@ object YouTubeMusicClient {
     }
 
     private fun parseDuration(text: String): Long {
-        val parts = text.split(":").mapNotNull { it.toLongOrNull() }
+        // The id locale writes durations with a dot ("3.17", not
+        // "3:17"): splitting/matching only on ":" left every search
+        // and collection song with duration 0.
+        val parts = text.trim().split(Regex("[:.]")).mapNotNull { it.toLongOrNull() }
         if (parts.isEmpty()) return 0L
         var seconds = 0L
         for (p in parts) seconds = seconds * 60 + p

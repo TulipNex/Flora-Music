@@ -101,11 +101,16 @@ object MusicScanner {
 
         val selection = buildString {
             append("${MediaStore.Audio.Media.IS_MUSIC} != 0")
+            // Pending rows are this app's own in-progress downloads:
+            // the full scan used to include them, so a partial file
+            // entered the library (and stayed as a ghost row after a
+            // cancelled download, since quick sync never sees the
+            // deletion). Only published files are library songs.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                append(" AND ${MediaStore.Audio.Media.IS_PENDING} = 0")
+            }
             if (sinceSeconds != null) {
                 append(" AND (${MediaStore.Audio.Media.DATE_ADDED} >= ? OR ${MediaStore.Audio.Media.DATE_MODIFIED} >= ?)")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    append(" AND ${MediaStore.Audio.Media.IS_PENDING} = 0")
-                }
             }
         }
         val selectionArgs = if (sinceSeconds != null) {

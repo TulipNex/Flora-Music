@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- flora_session.xml holds Google session cookies for online mode;
-     it must never be included in a backup. Everything else keeps the
+     it must never be included in a backup. The login WebView keeps
+     its own cookie store under app_webview, which is the same session
+     material, so it is excluded too. Everything else keeps the
      default backup behaviour. -->
 <full-backup-content>
     <exclude domain="sharedpref" path="flora_session.xml"/>
+    <exclude domain="root" path="app_webview"/>
 </full-backup-content>

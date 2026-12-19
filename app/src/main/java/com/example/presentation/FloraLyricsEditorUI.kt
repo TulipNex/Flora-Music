@@ -17,6 +17,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -114,34 +116,52 @@ fun formatLinesToRawLyrics(lines: List<EditableLyricLine>): String {
 @Composable
 fun FloraLyricsEditorDialog(
     initialLyrics: String,
+    editingSongId: Long? = null,
     viewModel: MusicViewModel,
     onSave: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var isSyncedMode by remember { mutableStateOf(false) }
-    var rawText by remember { mutableStateOf(TextFieldValue(initialLyrics)) }
-    val lines = remember { mutableStateListOf<EditableLyricLine>() }
-
-    // Initialize lines from initialLyrics
-    LaunchedEffect(Unit) {
-        val parsed = parseRawLyricsToLines(initialLyrics)
-        lines.clear()
-        lines.addAll(parsed)
-        // If initial lyrics have timestamps, default to Disinkronkan
-        if (parsed.any { it.timestampMs != null }) {
-            isSyncedMode = true
+    // Saveable like the metadata editor that hosts this dialog (its
+    // showLyricsEditor flag is saveable, so the dialog stays open
+    // across rotation): with plain remember, rotating the phone
+    // silently dropped every lyric edit made here. Lines persist as
+    // their formatted LRC text, the same form saving produces.
+    var isSyncedMode by rememberSaveable {
+        mutableStateOf(parseRawLyricsToLines(initialLyrics).any { it.timestampMs != null })
+    }
+    var rawText by rememberSaveable(saver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(initialLyrics))
+    }
+    val lines = rememberSaveable(
+        saver = Saver<androidx.compose.runtime.snapshots.SnapshotStateList<EditableLyricLine>, String>(
+            save = { formatLinesToRawLyrics(it) },
+            restore = { restored ->
+                mutableStateListOf<EditableLyricLine>().apply {
+                    addAll(parseRawLyricsToLines(restored))
+                }
+            }
+        )
+    ) {
+        mutableStateListOf<EditableLyricLine>().apply {
+            addAll(parseRawLyricsToLines(initialLyrics))
         }
     }
 
     val playbackPosition by viewModel.playerController.playbackPosition.collectAsState()
+    val currentSong by viewModel.playerController.currentSong.collectAsState()
+    // The editor is locked to its song, but playback is not: after
+    // auto-next the timestamp/preview/seek controls would stamp and
+    // move the NEXT song while editing this one's lyrics.
+    val controlsEnabled = editingSongId == null || currentSong?.id == editingSongId
     val isPlaying by viewModel.playerController.isPlaying.collectAsState()
+    val playWhenReady by viewModel.playerController.playWhenReady.collectAsState()
     val duration by viewModel.playerController.duration.collectAsState()
 
     val clipboardManager = LocalClipboardManager.current
     val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
-    var lineToEditIndex by remember { mutableStateOf<Int?>(null) }
+    var lineToEditIndex by rememberSaveable { mutableStateOf<Int?>(null) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -421,6 +441,7 @@ fun FloraLyricsEditorDialog(
                                         ) {
                                             // Tombol Timestamp / Sync Button
                                             Button(
+                                                enabled = controlsEnabled,
                                                 onClick = {
                                                     lines[index] = item.copy(timestampMs = playbackPosition)
                                                     // Auto advance to next line if playing
@@ -469,12 +490,12 @@ fun FloraLyricsEditorDialog(
                                                 onClick = {
                                                     if (item.timestampMs != null) {
                                                         viewModel.playerController.seekTo(item.timestampMs!!)
-                                                        if (!isPlaying) {
+                                                        if (!playWhenReady) {
                                                             viewModel.playerController.togglePlay()
                                                         }
                                                     }
                                                 },
-                                                enabled = item.timestampMs != null,
+                                                enabled = controlsEnabled && item.timestampMs != null,
                                                 modifier = Modifier.size(36.dp)
                                             ) {
                                                 Icon(
@@ -525,6 +546,14 @@ fun FloraLyricsEditorDialog(
                             }
                         }
 
+                        if (!controlsEnabled) {
+                            Text(
+                                text = "Lagu yang diputar sudah berganti; kontrol sinkronisasi dinonaktifkan agar posisi lagu lain tidak tertulis ke lirik ini.",
+                                color = TextSecondary,
+                                fontSize = 12.sp,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                        }
                         HorizontalDivider(color = DividerSlate, thickness = 1.dp)
 
                         // Bilah Pemutar Bawah (Sync Player Controller)
@@ -547,11 +576,11 @@ fun FloraLyricsEditorDialog(
                                         .size(44.dp)
                                         .clip(CircleShape)
                                         .background(EmeraldGreen)
-                                        .clickable { viewModel.playerController.togglePlay() },
+                                        .clickable(enabled = controlsEnabled) { viewModel.playerController.togglePlay() },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                        imageVector = if (playWhenReady) Icons.Default.Pause else Icons.Default.PlayArrow,
                                         contentDescription = "Play/Pause",
                                         tint = SoftWhite,
                                         modifier = Modifier.size(24.dp)
@@ -564,6 +593,7 @@ fun FloraLyricsEditorDialog(
                                         val newPos = (playbackPosition - 5000L).coerceAtLeast(0L)
                                         viewModel.playerController.seekTo(newPos)
                                     },
+                                    enabled = controlsEnabled,
                                     modifier = Modifier.size(40.dp)
                                 ) {
                                     Icon(
@@ -577,9 +607,10 @@ fun FloraLyricsEditorDialog(
                                 // Forward +5s
                                 IconButton(
                                     onClick = {
-                                        val newPos = (playbackPosition + 5000L).coerceAtMost(duration)
+                                        val newPos = if (duration > 0) (playbackPosition + 5000L).coerceAtMost(duration) else playbackPosition + 5000L
                                         viewModel.playerController.seekTo(newPos)
                                     },
+                                    enabled = controlsEnabled,
                                     modifier = Modifier.size(40.dp)
                                 ) {
                                     Icon(
@@ -645,9 +676,9 @@ fun EditLyricRowDialog(
     onDelete: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    var timestampMs by remember { mutableStateOf(initialTimestampMs) }
-    var timeText by remember { mutableStateOf(formatLyricTimestamp(initialTimestampMs)) }
-    var lyricText by remember { mutableStateOf(initialText) }
+    var timestampMs by rememberSaveable { mutableStateOf(initialTimestampMs) }
+    var timeText by rememberSaveable { mutableStateOf(formatLyricTimestamp(initialTimestampMs)) }
+    var lyricText by rememberSaveable { mutableStateOf(initialText) }
 
     Dialog(onDismissRequest = onDismiss) {
         Card(

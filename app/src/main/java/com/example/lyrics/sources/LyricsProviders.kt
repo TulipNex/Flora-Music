@@ -44,6 +44,7 @@ internal object LyricsHttp {
         .build()
 
     private const val UA = "Flora-Music (Android)"
+    private const val MAX_BODY_BYTES = 4L * 1024 * 1024
 
     suspend fun get(url: String, headers: Map<String, String> = emptyMap()): String? {
         val request = try {
@@ -85,7 +86,28 @@ internal object LyricsHttp {
 
                 override fun onResponse(call: Call, response: Response) {
                     val body = try {
-                        response.use { if (it.isSuccessful) it.body?.string() else null }
+                        response.use { resp ->
+                            if (!resp.isSuccessful) {
+                                null
+                            } else {
+                                resp.body?.let { b ->
+                                    // Bounded read: a provider (or the
+                                    // arbitrary lyricsUrl Binimum hands
+                                    // out) serving an endless/huge body
+                                    // must not OOM the app; real lyrics
+                                    // payloads are well under the cap.
+                                    val source = b.source()
+                                    source.request(MAX_BODY_BYTES + 1)
+                                    if (source.buffer.size > MAX_BODY_BYTES) {
+                                        null
+                                    } else {
+                                        val charset = b.contentType()?.charset(Charsets.UTF_8)
+                                            ?: Charsets.UTF_8
+                                        source.buffer.readString(charset)
+                                    }
+                                }
+                            }
+                        }
                     } catch (e: Exception) {
                         null
                     }
@@ -137,9 +159,68 @@ internal fun textToLines(text: String): List<LyricLine> =
         else -> emptyList()
     }
 
-private val LRC_METADATA_TAG = Regex("""\[[A-Za-z#][^:\]]*:.*]""")
+// Known LRC metadata keys only: the previous any-key pattern also
+// deleted sung plain lines like "[Chorus: la la la]".
+internal val LRC_METADATA_TAG = Regex(
+    """\[(ti|ar|al|by|offset|length|re|ve|au|id|hash|sign|total|language|lang|created|editor|tool|version):.*]""",
+    RegexOption.IGNORE_CASE
+)
 
-internal fun List<LyricLine>.hasWordTiming(): Boolean = any { it.words.isNotEmpty() }
+/**
+ * Real word timing, not merely word spans: untimed TTML spans are kept
+ * as zero-duration words at the line start (so their text survives),
+ * and counting those claimed rich/word sync for plain text.
+ */
+internal fun List<LyricLine>.hasWordTiming(): Boolean =
+    any { line -> line.words.any { it.endTimeMs > it.startTimeMs } }
+
+private fun lyricsTokens(text: String, stripBrackets: Boolean = true): Set<String> {
+    val cleaned = if (stripBrackets) {
+        text.lowercase().replace(Regex("""\(.*?\)|\[.*?\]"""), " ")
+    } else {
+        text.lowercase()
+    }
+    return cleaned.split(Regex("""[^\p{L}\p{N}]+"""))
+        .filter { it.length > 1 }
+        .toSet()
+}
+
+private val UNKNOWN_ARTIST_TOKENS = setOf("unknown", "artist", "various", "topic")
+
+/**
+ * A fuzzy metadata match must at least share a title token and (when both
+ * sides are known) an artist token with the song. Providers return
+ * unrelated tracks for generic titles — Binimum offered "Complexion
+ * (A Zulu Love)" for "Love", KuGou keyword search returns singer/title
+ * swapped candidates — and duration alone let those through to be cached
+ * at rich/synced priority. Reject only clear mismatches.
+ */
+internal fun metadataMatches(entryTitle: String, entryArtist: String, song: Song): Boolean {
+    val entryTitleTokens = lyricsTokens(entryTitle)
+    val songTitleTokens = lyricsTokens(song.title)
+    if (entryTitleTokens.isNotEmpty() && songTitleTokens.isNotEmpty() &&
+        entryTitleTokens.intersect(songTitleTokens).isEmpty()
+    ) return false
+    val entryArtistTokens = lyricsTokens(entryArtist) - UNKNOWN_ARTIST_TOKENS
+    val songArtistTokens = lyricsTokens(song.artist) - UNKNOWN_ARTIST_TOKENS
+    if (entryArtistTokens.isNotEmpty() && songArtistTokens.isNotEmpty() &&
+        entryArtistTokens.intersect(songArtistTokens).isEmpty()
+    ) return false
+    return true
+}
+
+/**
+ * Title similarity keeping bracketed suffixes: "Secukupnya (Dipha Barus
+ * Remix)" is a different version from "Secukupnya" even at the same
+ * duration, and word timing alone let the wrong version win.
+ */
+internal fun titleSimilarity(entryTitle: String, songTitle: String): Double {
+    val stop = setOf("feat", "ft", "featuring")
+    val entry = lyricsTokens(entryTitle, stripBrackets = false) - stop
+    val song = lyricsTokens(songTitle, stripBrackets = false) - stop
+    if (entry.isEmpty() || song.isEmpty()) return 0.0
+    return entry.intersect(song).size.toDouble() / entry.union(song).size
+}
 
 /** Existing Better Lyrics provider, classified rich/synced by its content. */
 internal class BetterLyricsVariantProvider : VariantLyricsProvider {
@@ -158,8 +239,11 @@ internal class BetterLyricsVariantProvider : VariantLyricsProvider {
         } ?: return emptyList()
         val variant = when {
             data.lyrics.hasWordTiming() -> LyricsVariant.BETTERLYRICS_RICH
-            data.synced -> LyricsVariant.BETTERLYRICS_SYNCED
-            else -> return emptyList()
+            data.synced && data.lyrics.any { it.timestampMs > 0 } ->
+                LyricsVariant.BETTERLYRICS_SYNCED
+            // Untimed TTML is plain text; dropping it lost the only
+            // lyrics some songs have, claiming synced broke the view.
+            else -> LyricsVariant.BETTERLYRICS_PLAIN
         }
         return listOf(LyricsSourceResult(variant, data.lyrics, data.language))
     }
@@ -172,12 +256,14 @@ internal class BetterLyricsVariantProvider : VariantLyricsProvider {
  */
 internal class UnisonProvider : VariantLyricsProvider {
     override suspend fun fetch(song: Song): List<LyricsSourceResult> {
-        val urls = mutableListOf<String>()
+        // (url, isVideoIdLookup): a videoId hit is exact by construction,
+        // a metadata hit is fuzzy and gets verified below.
+        val urls = mutableListOf<Pair<String, Boolean>>()
         if (YouTubeMusicClient.isOnline(song)) {
             urls.add(
                 "https://unison.betterlyrics.org/lyrics".toHttpUrl().newBuilder()
                     .addQueryParameter("v", YouTubeMusicClient.videoIdOf(song))
-                    .build().toString()
+                    .build().toString() to true
             )
         }
         urls.add(
@@ -188,10 +274,10 @@ internal class UnisonProvider : VariantLyricsProvider {
                     if (song.album.isNotBlank()) addQueryParameter("album", song.album)
                     if (song.duration > 0) addQueryParameter("duration", (song.duration / 1000).toString())
                 }
-                .build().toString()
+                .build().toString() to false
         )
 
-        for (url in urls) {
+        for ((url, isVideoIdLookup) in urls) {
             val body = LyricsHttp.get(url) ?: continue
             val entry = try {
                 JSONObject(body).optJSONObject("data")
@@ -199,6 +285,14 @@ internal class UnisonProvider : VariantLyricsProvider {
                 null
             } ?: continue
             if (entry.optBoolean("hidden")) continue
+            // The entry carries the song/artist it belongs to; a fuzzy
+            // metadata match for a different song (same title, other
+            // artist) was accepted and cached at rich priority. Reject
+            // only clear mismatches: no shared title token, or no shared
+            // artist token when the artist is actually known.
+            if (!isVideoIdLookup &&
+                !metadataMatches(entry.optString("song"), entry.optString("artist"), song)
+            ) continue
             val raw = entry.optString("lyrics").takeIf { it.isNotBlank() } ?: continue
             val syncType = entry.optString("syncType").lowercase()
             val lines = if (raw.trimStart().startsWith("<")) ttmlToLines(raw) else textToLines(raw)
@@ -209,7 +303,8 @@ internal class UnisonProvider : VariantLyricsProvider {
                 lines.any { it.timestampMs > 0 } -> LyricsVariant.UNISON_SYNCED
                 else -> LyricsVariant.UNISON_PLAIN
             }
-            return listOf(LyricsSourceResult(variant, lines))
+            val language = entry.optString("language").takeIf { it.isNotBlank() }
+            return listOf(LyricsSourceResult(variant, lines, language))
         }
         return emptyList()
     }
@@ -238,6 +333,12 @@ internal class BinimumProvider : VariantLyricsProvider {
 
         val matches = (0 until results.length()).mapNotNull { results.optJSONObject(it) }
             .filter { it.optString("lyricsUrl").startsWith("https://") }
+            // Results carry track_name/artist_name but were never checked:
+            // unrelated tracks (and same-duration other versions) passed
+            // on duration alone and were cached at rich priority.
+            .filter {
+                metadataMatches(it.optString("track_name"), it.optString("artist_name"), song)
+            }
             // A match far from this song's duration is another version
             // (live/remix) whose timing is wrong here. Sorting alone let
             // a word-timed wrong version beat the correct-duration match
@@ -249,7 +350,12 @@ internal class BinimumProvider : VariantLyricsProvider {
                     kotlin.math.abs(d - song.duration / 1000.0) <= DURATION_TOLERANCE_SEC
             }
             .sortedWith(
+                // Closest title first: a word-timed remix/original must
+                // not beat the line-timed version actually playing when
+                // both share a duration.
                 compareByDescending<JSONObject> {
+                    titleSimilarity(it.optString("track_name"), song.title)
+                }.thenByDescending {
                     it.optString("timing_type") in setOf("word", "syllable")
                 }.thenBy {
                     val d = it.optDouble("duration", Double.NaN)
@@ -265,6 +371,10 @@ internal class BinimumProvider : VariantLyricsProvider {
             ) ?: continue
             val lines = ttmlToLines(ttml)
             if (lines.none { it.text.isNotBlank() }) continue
+            // A TTML with no timing at all is plain text; claiming
+            // BINIMUM_SYNCED showed it as an all-at-0:00 synced view and
+            // cached it at synced priority. Try the next match instead.
+            if (!lines.hasWordTiming() && lines.none { it.timestampMs > 0 }) continue
             val variant = if (lines.hasWordTiming()) LyricsVariant.BINIMUM_RICH
             else LyricsVariant.BINIMUM_SYNCED
             return listOf(LyricsSourceResult(variant, lines))
@@ -295,10 +405,17 @@ internal class LrcLibProvider : VariantLyricsProvider {
         entry.optString("syncedLyrics").takeIf { it.isNotBlank() && syncedTrusted }?.let { lrc ->
             val lines = textToLines(lrc)
             if (lines.any { it.text.isNotBlank() }) {
-                out.add(LyricsSourceResult(LyricsVariant.LRCLIB_SYNCED, lines))
+                // syncedLyrics without any timestamp is plain text;
+                // claiming LRCLIB_SYNCED showed an all-at-0:00 synced
+                // view and cached it at synced priority.
+                val variant = if (lines.any { it.timestampMs > 0 }) LyricsVariant.LRCLIB_SYNCED
+                else LyricsVariant.LRCLIB_PLAIN
+                out.add(LyricsSourceResult(variant, lines))
             }
         }
-        entry.optString("plainLyrics").takeIf { it.isNotBlank() }?.let { plain ->
+        entry.optString("plainLyrics").takeIf {
+            it.isNotBlank() && out.none { r -> r.variant == LyricsVariant.LRCLIB_PLAIN }
+        }?.let { plain ->
             val lines = textToLines(plain)
             if (lines.any { it.text.isNotBlank() }) {
                 out.add(LyricsSourceResult(LyricsVariant.LRCLIB_PLAIN, lines))
@@ -342,6 +459,12 @@ internal class LrcLibProvider : VariantLyricsProvider {
         } ?: return null
         val candidates = (0 until results.length()).mapNotNull { results.optJSONObject(it) }
             .filter { !it.optBoolean("instrumental") && it.hasLyrics() }
+            // Search is fuzzy and candidates were judged by duration
+            // alone: a different song at a closer duration beat the
+            // right one and was cached as synced.
+            .filter {
+                metadataMatches(it.optString("trackName"), it.optString("artistName"), song)
+            }
         if (candidates.isEmpty()) return null
         val durationSec = song.duration / 1000.0
         fun durationDiff(entry: JSONObject): Double {
@@ -383,7 +506,11 @@ internal class LrcLibProvider : VariantLyricsProvider {
  */
 internal class KuGouProvider : VariantLyricsProvider {
     override suspend fun fetch(song: Song): List<LyricsSourceResult> {
-        val keyword = "${normalize(song.title)} - ${normalize(song.artist)}"
+        // Artist first: KuGou keyword search parses "artist - title".
+        // Title-first returned zero candidates for many songs (verified
+        // live: "Secukupnya - Hindia" → 0, "Hindia - Secukupnya" → 2)
+        // and singer/title-swapped candidates for others.
+        val keyword = "${normalize(song.artist)} - ${normalize(song.title)}"
         val searchUrl = "https://lyrics.kugou.com/search".toHttpUrl().newBuilder()
             .addQueryParameter("ver", "1")
             .addQueryParameter("man", "yes")
@@ -405,6 +532,9 @@ internal class KuGouProvider : VariantLyricsProvider {
         // here; previously the first parseable one won regardless and was
         // cached. Closest duration first, far versions rejected.
         val ordered = (0 until candidates.length()).mapNotNull { candidates.optJSONObject(it) }
+            // Candidates carry song/singer; swapped or unrelated ones at
+            // a matching duration were accepted and cached.
+            .filter { metadataMatches(it.optString("song"), it.optString("singer"), song) }
             .filter { candidate ->
                 val candidateDuration = candidate.optLong("duration", 0L)
                 song.duration <= 0 || candidateDuration <= 0 ||
@@ -444,7 +574,10 @@ internal class KuGouProvider : VariantLyricsProvider {
                 continue
             }
             val lines = stripCreditLines(textToLines(lrc))
-            if (lines.any { it.text.isNotBlank() }) {
+            // Plain text from KuGou is not line-synced; claiming
+            // KUGOU_SYNCED showed an all-at-0:00 synced view and cached
+            // it at synced priority. Try the next candidate instead.
+            if (lines.any { it.text.isNotBlank() } && lines.any { it.timestampMs > 0 }) {
                 return listOf(LyricsSourceResult(LyricsVariant.KUGOU_SYNCED, lines))
             }
         }
@@ -458,16 +591,17 @@ internal class KuGouProvider : VariantLyricsProvider {
      * carry an explicit credit keyword.
      */
     private fun stripCreditLines(lines: List<LyricLine>): List<LyricLine> {
+        // Only a contiguous credit block at the very start/end is
+        // stripped: a credit keyword inside a sung line near the edge
+        // previously also deleted the sung lines before/after it.
         var start = 0
         var end = lines.size
-        val headLimit = minOf(5, lines.size)
-        for (i in 0 until headLimit) {
-            if (CREDIT_KEYWORDS.any { lines[i].text.contains(it) }) start = i + 1
-        }
-        val tailLimit = maxOf(start, lines.size - 5)
-        for (i in lines.lastIndex downTo tailLimit) {
-            if (CREDIT_KEYWORDS.any { lines[i].text.contains(it) }) end = i
-        }
+        while (start < minOf(5, lines.size) &&
+            CREDIT_KEYWORDS.any { lines[start].text.contains(it) }
+        ) start++
+        while (end > maxOf(start, lines.size - 5) &&
+            CREDIT_KEYWORDS.any { lines[end - 1].text.contains(it) }
+        ) end--
         return if (start == 0 && end == lines.size) lines else lines.subList(start, end)
     }
 
