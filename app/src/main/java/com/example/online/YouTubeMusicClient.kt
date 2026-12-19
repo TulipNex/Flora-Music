@@ -168,8 +168,9 @@ object YouTubeMusicClient {
         }
         val formats = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
             ?: throw IllegalStateException("Stream tidak tersedia")
-        // Prefer Opus 251, then AAC 140, then HE-AAC 139.
-        for (itag in intArrayOf(251, 140, 139)) {
+        // Prefer AAC 140: Opus-in-WebM (251) fails to decode on some
+        // Android devices through Media3, AAC plays everywhere.
+        for (itag in intArrayOf(140, 251, 139)) {
             for (i in 0 until formats.length()) {
                 val f = formats.optJSONObject(i) ?: continue
                 if (f.optInt("itag") == itag) {

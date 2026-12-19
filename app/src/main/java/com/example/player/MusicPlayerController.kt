@@ -28,7 +28,25 @@ class MusicPlayerController(
     val player: ExoPlayer get() = exoPlayer
     private var exoPlayer: ExoPlayer = run {
         val appContext = context.applicationContext
-        androidx.media3.exoplayer.ExoPlayer.Builder(appContext).build().apply {
+        // googlevideo stream URLs are tied to the client that requested
+        // them; without a matching User-Agent they can be refused.
+        val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+            .setUserAgent("com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)")
+            .setAllowCrossProtocolRedirects(true)
+        val defaultFactory = androidx.media3.datasource.DefaultDataSource.Factory(
+            appContext, httpFactory
+        )
+        // Chunked range reads keep googlevideo streams alive past the
+        // ~1 MiB cutoff some clients get without a PO token.
+        val chunkedFactory = androidx.media3.datasource.DataSource.Factory {
+            ChunkedDataSource(defaultFactory.createDataSource())
+        }
+        val mediaSourceFactory =
+            androidx.media3.exoplayer.source.DefaultMediaSourceFactory(appContext)
+                .setDataSourceFactory(chunkedFactory)
+        androidx.media3.exoplayer.ExoPlayer.Builder(appContext)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build().apply {
             val audioAttributes = androidx.media3.common.AudioAttributes.Builder()
                 .setUsage(androidx.media3.common.C.USAGE_MEDIA)
                 .setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -67,6 +85,13 @@ class MusicPlayerController(
     private val _sleepTimerSecondsLeft = MutableStateFlow<Int?>(null)
     val sleepTimerSecondsLeft: StateFlow<Int?> = _sleepTimerSecondsLeft.asStateFlow()
 
+    private val _playbackError = MutableStateFlow<String?>(null)
+    val playbackError: StateFlow<String?> = _playbackError.asStateFlow()
+
+    fun clearPlaybackError() {
+        _playbackError.value = null
+    }
+
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var timerJob: Job? = null
     private var sleepTimerJob: Job? = null
@@ -93,6 +118,7 @@ class MusicPlayerController(
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 Log.e(tag, "ExoPlayer playback error: ${error.errorCodeName}", error)
                 _isPlaying.value = false
+                _playbackError.value = "Gagal memutar: ${error.errorCodeName}"
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -221,6 +247,7 @@ class MusicPlayerController(
                 if (e is CancellationException) throw e
                 Log.e(tag, "Online stream failed for ${song.title}", e)
                 _isPlaying.value = false
+                _playbackError.value = "Gagal memutar lagu online: ${e.message}"
             }
         }
     }

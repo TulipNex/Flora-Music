@@ -245,6 +245,14 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
     val currentSong by viewModel.playerController.currentSong.collectAsState()
     val isPlaying by viewModel.playerController.isPlaying.collectAsState()
     val onlineMode by viewModel.onlineMode.collectAsState()
+    val playbackError by viewModel.playerController.playbackError.collectAsState()
+
+    LaunchedEffect(playbackError) {
+        playbackError?.let { message ->
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            viewModel.playerController.clearPlaybackError()
+        }
+    }
 
     var showPlaylistManagerDialog by remember { mutableStateOf(false) }
     var songToAddPlaylist by remember { mutableStateOf<Song?>(null) }
