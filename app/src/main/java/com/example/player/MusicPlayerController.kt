@@ -132,7 +132,8 @@ class MusicPlayerController(
                     }
                     return
                 }
-                _playbackError.value = "Gagal memutar: ${error.errorCodeName}"
+                _playbackError.value =
+                    "Gagal memutar: ${error.errorCodeName} (${error.cause?.message ?: error.message})"
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
