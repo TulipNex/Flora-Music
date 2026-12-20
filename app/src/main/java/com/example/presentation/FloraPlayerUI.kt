@@ -1379,7 +1379,7 @@ fun FullScreenLyricsView(
                     LyricsParser.getActiveLineIndex(lines, effectivePosition)
                 }
                 val scrollIndex = remember(lines, effectivePosition) {
-                    val idx = LyricsParser.getActiveLineIndex(lines, effectivePosition + 500L)
+                    val idx = LyricsParser.getActiveLineIndex(lines, effectivePosition + 540L)
                     if (idx == -1) 0 else idx
                 }
                 val activeIndexClean = if (activeIndex == -1) 0 else activeIndex
@@ -1403,8 +1403,18 @@ fun FullScreenLyricsView(
                 val configuration = LocalConfiguration.current
                 val screenHeight = configuration.screenHeightDp.dp
                 val isLandscape = configuration.screenWidthDp > configuration.screenHeightDp
-                val verticalPadding = screenHeight * 0.48f
+                val verticalPadding = screenHeight * 0.40f
                 var lastLandscape by remember { mutableStateOf(isLandscape) }
+                // Scroll stagger ytm-rs: list lompat ke posisi baru, tiap baris ease
+                // dari posisi lamanya dengan durasi menurut jarak dari baris aktif.
+                val scrollAnims = remember { mutableStateListOf<Triple<Long, Float, Int>>() }
+                var scrollFrameMs by remember { mutableLongStateOf(0L) }
+                LaunchedEffect(scrollAnims.size) {
+                    while (scrollAnims.isNotEmpty()) {
+                        withFrameMillis { scrollFrameMs = it }
+                        scrollAnims.removeAll { scrollFrameMs - it.first > 2000L }
+                    }
+                }
 
                 // ytm-rs: scroll manual menghentikan auto-scroll, lanjut lagi setelah 25 detik
                 LaunchedEffect(isDragged) {
@@ -1443,19 +1453,17 @@ fun FullScreenLyricsView(
                             val targetY = when (lyricsActivePosition) {
                                 "TOP" -> viewportStart + with(density) { 80.dp.roundToPx() }
                                 "BOTTOM" -> viewportEnd - itemInfo.size - with(density) { 160.dp.roundToPx() }
-                                else -> viewportStart + (viewportHeight - itemInfo.size) / 2
+                                // anchor ytm-rs 0.37: tengah baris aktif di 37% viewport
+                                else -> viewportStart + (viewportHeight * 0.37f).toInt() - itemInfo.size / 2
                             }
                             val delta = itemInfo.offset - targetY
-                            if (rotated && kotlin.math.abs(delta) > 2) {
+                            if (kotlin.math.abs(delta) > 2) {
                                 listState.scrollBy(delta.toFloat())
-                            } else if (kotlin.math.abs(delta) > 2) {
-                                listState.animateScrollBy(
-                                    value = delta.toFloat(),
-                                    animationSpec = tween(
-                                        durationMillis = 750,
-                                        easing = CubicBezierEasing(0.86f, 0f, 0.2f, 1f)
-                                    )
-                                )
+                                if (!rotated) {
+                                    scrollAnims.add(Triple(android.os.SystemClock.uptimeMillis(), delta.toFloat(), scrollIndex))
+                                } else {
+                                    scrollAnims.clear()
+                                }
                             }
                         }
                     }
@@ -1486,6 +1494,23 @@ fun FullScreenLyricsView(
                         val itemFontSize = if (line.isBackground) (lineBaseFontSize * 0.75f).sp else lineBaseFontSize.sp
                         val itemLineHeight = (itemFontSize.value * lyricsLineHeightMultiplier).sp
 
+                        val staggerDy = if (scrollAnims.isEmpty()) 0f else {
+                            var dy = 0f
+                            for ((startMs, deltaPx, activeIdx) in scrollAnims) {
+                                val rel = listIndex - activeIdx
+                                val i = kotlin.math.abs(rel).toDouble()
+                                val above = (rel < 0 && deltaPx >= 0f) || (rel > 0 && deltaPx < 0f)
+                                val durMs = if (above) {
+                                    750.0 + minOf(i, 6.0) * 20.0
+                                } else {
+                                    750.0 + kotlin.math.ln(i + 2.0) * 80.0 + (i + 1.0) * 20.0
+                                }
+                                val p = ((scrollFrameMs - startMs) / durMs).coerceIn(0.0, 1.0).toFloat()
+                                dy += deltaPx * (1f - CubicBezierEasing(0.86f, 0f, 0.2f, 1f).transform(p))
+                            }
+                            dy
+                        }
+                        Box(modifier = Modifier.graphicsLayer { translationY = staggerDy }) {
                         FullScreenLyricItem(
                             line = line,
                             isActive = isAudioActive,
@@ -1504,6 +1529,7 @@ fun FullScreenLyricsView(
                             },
                             distance = kotlin.math.abs(listIndex - activeIndexClean)
                         )
+                        }
                     }
                 }
             }
