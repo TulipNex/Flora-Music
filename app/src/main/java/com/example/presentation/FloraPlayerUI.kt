@@ -1721,11 +1721,11 @@ fun SynchronizedLyricsLayout(
                         val viewportHeight = viewportEnd - viewportStart
                         if (viewportHeight <= 0) return@LaunchedEffect
 
-                        var itemInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.index == scrollIndex }
+                        var itemInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.index == activeIndexClean }
                         if (itemInfo == null) {
                             listState.scrollToItem(activeIndexClean)
                             yield()
-                            itemInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == scrollIndex }
+                            itemInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == activeIndexClean }
                         }
 
                         if (itemInfo != null) {
