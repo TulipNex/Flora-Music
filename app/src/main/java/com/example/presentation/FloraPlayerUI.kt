@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -1195,7 +1196,7 @@ fun FullScreenLyricItem(
                 lineColor = otherColor,
                 expressiveAccent = activeColor,
                 isBackground = line.isBackground,
-                focusedAlpha = 0.5f,
+                focusedAlpha = 0.3f,
                 alignment = textAlign
             )
         } else {
@@ -1399,8 +1400,11 @@ fun FullScreenLyricsView(
                 val isDragged by listState.interactionSource.collectIsDraggedAsState()
                 var userScrolledManually by remember { mutableStateOf(false) }
                 val density = LocalDensity.current
-                val screenHeight = LocalConfiguration.current.screenHeightDp.dp
+                val configuration = LocalConfiguration.current
+                val screenHeight = configuration.screenHeightDp.dp
+                val isLandscape = configuration.screenWidthDp > configuration.screenHeightDp
                 val verticalPadding = screenHeight * 0.48f
+                var lastLandscape by remember { mutableStateOf(isLandscape) }
 
                 // ytm-rs: scroll manual menghentikan auto-scroll, lanjut lagi setelah 25 detik
                 LaunchedEffect(isDragged) {
@@ -1412,8 +1416,16 @@ fun FullScreenLyricsView(
                     }
                 }
 
-                LaunchedEffect(scrollIndex, userScrolledManually, lyricsActivePosition) {
+                LaunchedEffect(scrollIndex, userScrolledManually, lyricsActivePosition, isLandscape) {
                     if (!userScrolledManually && !isDragged && scrollIndex in lines.indices) {
+                        // Rotasi: offset scroll lama (acuan potrait) tidak valid di
+                        // landscape; tunggu layout baru lalu snap, jangan animasi jauh.
+                        val rotated = lastLandscape != isLandscape
+                        if (rotated) {
+                            lastLandscape = isLandscape
+                            yield()
+                            yield()
+                        }
                         val layoutInfo = listState.layoutInfo
                         val viewportStart = layoutInfo.viewportStartOffset
                         val viewportEnd = layoutInfo.viewportEndOffset
@@ -1434,7 +1446,9 @@ fun FullScreenLyricsView(
                                 else -> viewportStart + (viewportHeight - itemInfo.size) / 2
                             }
                             val delta = itemInfo.offset - targetY
-                            if (kotlin.math.abs(delta) > 2) {
+                            if (rotated && kotlin.math.abs(delta) > 2) {
+                                listState.scrollBy(delta.toFloat())
+                            } else if (kotlin.math.abs(delta) > 2) {
                                 listState.animateScrollBy(
                                     value = delta.toFloat(),
                                     animationSpec = tween(
@@ -2896,7 +2910,7 @@ fun FloraWordLevelLyrics(
                         0.038f * kotlin.math.sin(charLp * kotlin.math.PI.toFloat()) * kotlin.math.exp(-3f * charLp)
                     } else 0f
 
-                    val charScaleX = 1f + (wobble * 0.025f) + crescendoDeltaX + (nudgeScale * 0.3f)
+                    val charScaleX = 1f
                     val charBounds = layoutResult.getBoundingBox(charOffset)
                     lineTotalPushes[lineIdx] += charBounds.width * (charScaleX - 1f)
                 }
@@ -2934,7 +2948,7 @@ fun FloraWordLevelLyrics(
                         ((wProg - cInW / wLen) * wLen).coerceIn(0.0, 1.0).toFloat()
                     } else 0f
 
-                    val shouldGlow = wordItem != null && !isWordSung && sungFactor > 0.001f
+                    val shouldGlow = wordItem != null && charLp > 0.001f
 
                     var crescendoDeltaX = 0f
                     var crescendoDeltaY = 0f
@@ -2972,50 +2986,96 @@ fun FloraWordLevelLyrics(
                         nudgeStrength * kotlin.math.sin(charLp * kotlin.math.PI.toFloat()) * kotlin.math.exp(-3f * charLp)
                     } else 0f
                     
-                    val charScaleX = 1f + wobbleX + crescendoDeltaX + nudgeScale * 0.3f
-                    val charScaleY = 1f + wobbleY + crescendoDeltaY + nudgeScale
-
-                    withTransform({
-                        var waveOffset = 0f
-                        if (groupWord != null) {
-                            val wallTime = System.currentTimeMillis()
-                            val adjSmoothPos = smoothPosition
-                            val timeInGroup = (adjSmoothPos - groupWord.groupStartMs).toFloat()
-                            val timeToGroupEnd = (groupWord.groupEndMs - adjSmoothPos).toFloat()
-                            val waveFade = (timeInGroup / 200f).coerceIn(0f, 1f) * (timeToGroupEnd / 200f).coerceIn(0f, 1f)
-                            if (waveFade > 0.01f) {
-                                val waveSpeed = 0.006f
-                                val waveHeight = 3.24f
-                                val phaseOffset = i * 0.4f
-                                waveOffset = kotlin.math.sin(wallTime * waveSpeed + phaseOffset) * waveHeight * waveFade
+                    // === Animasi per kata persis ytm-rs/Better Lyrics (default) ===
+                    val emPx = with(density) { lyricStyle.fontSize.toPx() }
+                    var liftEm = 0f
+                    var letterScale = 1f
+                    var wobbleTxEm = 0f
+                    var wobbleSx = 1f
+                    var rampStart = -0.2f
+                    var rampEnd = -0.1f
+                    if (wordItem != null) {
+                        val durMs = (wordItem.endTimeMs - wordItem.startTimeMs).toDouble().coerceAtLeast(1.0)
+                        val eMs = (smoothPosition - wordItem.startTimeMs).toDouble()
+                        // Swipe: p dari -lead selama 1.6x durasi, ramp -0.2..-0.1 -> 1.4..1.5
+                        val pSwipe = ((eMs + 0.1 * durMs) / (1.6 * durMs)).coerceIn(0.0, 1.0).toFloat()
+                        rampStart = -0.2f + 1.6f * pSwipe
+                        rampEnd = -0.1f + 1.6f * pSwipe
+                        // Letter wave: planLetterWave, crest 0.05em settle 0.02em, 0.9 dtk
+                        val n = wordLenMap[i].coerceAtLeast(1)
+                        val idx = charInWordMap[i]
+                        val sd = durMs * 1.6
+                        val lead = durMs * 0.1
+                        val rise = 360.0
+                        val begin = (sd * (idx.toDouble() / n + 0.1) / 1.6).coerceIn(0.0, sd)
+                        val finish = (sd * ((idx + 1).toDouble() / n + 0.2) / 1.6).coerceIn(0.0, sd)
+                        val durL = maxOf(finish - begin, 1.0)
+                        val touched = begin - lead
+                        val litAt = touched + durL
+                        val (delayMs, waveDurMs) = if (litAt - rise > touched) {
+                            touched to (litAt - touched) / 0.4
+                        } else {
+                            (litAt - rise) to 900.0
+                        }
+                        val pFloat = ((eMs - delayMs) / waveDurMs).toFloat()
+                        if (pFloat >= 0f) {
+                            val pc = pFloat.coerceAtMost(1f)
+                            val peak = if (durMs > 1500.0) 1.11f else 1f
+                            if (pc < 0.4f) {
+                                val k = CubicBezierEasing(0.42f, 0f, 0.58f, 1f).transform(pc / 0.4f)
+                                liftEm = 0.05f * k
+                                letterScale = 1f + (peak - 1f) * k
+                            } else {
+                                val k = CubicBezierEasing(0f, 0f, 0.58f, 1f).transform((pc - 0.4f) / 0.6f)
+                                liftEm = 0.05f + (0.02f - 0.05f) * k
+                                letterScale = peak + (1f - peak) * k
                             }
                         }
+                        // Wobble grup: pop menyamping 0.05em, scaleX 1.025, 1 detik
+                        val groupStart = groupWord?.groupStartMs ?: wordItem.startTimeMs
+                        val eGroup = (smoothPosition - groupStart).toDouble()
+                        if (eGroup >= 0.0 && eGroup < 1000.0) {
+                            val pw = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f).transform((eGroup / 1000.0).toFloat())
+                            if (pw < 0.125f) {
+                                val k = pw / 0.125f
+                                wobbleTxEm = 0.05f * k
+                                wobbleSx = 1f + 0.025f * k
+                            } else if (pw < 0.75f) {
+                                val k = CubicBezierEasing(0.42f, 0f, 0.58f, 1f).transform((pw - 0.125f) / 0.625f)
+                                wobbleTxEm = 0.05f * (1f - k)
+                                wobbleSx = 1.025f - 0.025f * k
+                            }
+                        }
+                    }
+                    val charScaleX = letterScale * wobbleSx
+                    val charScaleY = letterScale
 
-                        translate(left = alignShift + lineCurrentPushes[lineIdx] + charBounds.left, top = charBounds.top + waveOffset - kotlin.math.sin(charLp * kotlin.math.PI.toFloat()) * with(density) { 2.dp.toPx() })
+                    withTransform({
+                        translate(
+                            left = alignShift + lineCurrentPushes[lineIdx] + charBounds.left + wobbleTxEm * emPx,
+                            top = charBounds.top - liftEm * emPx
+                        )
                         if (wordIdx != -1) {
                             scale(
                                 charScaleX,
                                 charScaleY,
-                                pivot = Offset(charBounds.width / 2f, charBounds.height)
+                                pivot = Offset(charBounds.width / 2f, charBounds.height / 2f)
                             )
                         }
                     }) {
-                        if (shouldGlow) {
-                            val sMs = wordItem.startTimeMs
-                            val eMs = wordItem.endTimeMs
-                            val dur = eMs - sMs
-                            val wordLenText = wordItem.text.length.coerceAtLeast(1)
-                            val impactRatio = dur.toFloat() / wordLenText
-                            val fadeFactor = (sungFactor * 5f).coerceIn(0f, 1f) * ((1f - sungFactor) * 8f).coerceIn(0f, 1f)
-                            val impactFactor = (((impactRatio - 100f) / 250f).coerceIn(0f, 1f) * 0.6f + ((dur.toFloat() - 300f) / 1500f).coerceIn(0f, 1f) * 0.4f).coerceIn(0f, 1f) * fadeFactor
-                            if (impactFactor > 0.01f) {
-                                val glowAlpha = (0.35f * impactFactor).coerceIn(0f, 0.4f)
-                                val baseGlowRadius = 12.dp.toPx() * impactFactor                                                                                    
-                                if (baseGlowRadius > 0.5f && i in letterLayouts.indices) {
+                        // Glow: radius 0.8rem -> 0 dengan ease selama maks(1.2x, 1.2 dtk), alpha 0.5
+                        if (wordItem != null && i in letterLayouts.indices) {
+                            val durMs = (wordItem.endTimeMs - wordItem.startTimeMs).toFloat()
+                            val glowWindow = maxOf(1.2f * durMs, 1200f)
+                            val eMs = (smoothPosition - wordItem.startTimeMs).toFloat()
+                            if (eMs >= 0f && eMs < glowWindow && charLp > 0.001f) {
+                                val glowRadius = with(density) { 12.8.dp.toPx() } *
+                                    (1f - CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f).transform(eMs / glowWindow))
+                                if (glowRadius > 0.5f) {
                                     try {
                                         drawIntoCanvas { canvas ->
-                                            glowPaint.maskFilter = BlurMaskFilter(baseGlowRadius.coerceAtLeast(0.1f), BlurMaskFilter.Blur.NORMAL)
-                                            glowPaint.color = expressiveAccent.copy(alpha = glowAlpha).toArgb()
+                                            glowPaint.maskFilter = BlurMaskFilter(glowRadius, BlurMaskFilter.Blur.NORMAL)
+                                            glowPaint.color = expressiveAccent.copy(alpha = 0.5f).toArgb()
                                             val textToDraw = letterLayouts[i].layoutInput.text.text
                                             val yPos = letterLayouts[i].firstBaseline
                                             canvas.nativeCanvas.drawText(textToDraw, 0f, yPos, glowPaint)
@@ -3027,20 +3087,26 @@ fun FloraWordLevelLyrics(
                                 }
                             }
                         }
-                        val baseAlpha = if (isWordSung || charLp > 0.99f) 1f else (focusedAlpha + (1f - focusedAlpha) * sungFactor)
-                        drawText(textLayoutResult = letterLayouts[i], color = expressiveAccent.copy(alpha = if (wordIdx == -1) focusedAlpha else baseAlpha))
-                        if (!isWordSung && charLp > 0f && charLp < 1f) {
-                            val fXL = charBounds.width * charLp
-                            val eW = (charBounds.width * 0.45f).coerceAtLeast(1f)
-                            val sWL = (fXL - eW).coerceAtLeast(0f)
-                            if (sWL > 0f) {
-                                clipRect(left = 0f, top = 0f, right = sWL, bottom = charBounds.height) { drawText(textLayoutResult = letterLayouts[i], color = expressiveAccent) }
-                            }
-                            for (j in 0 until 12) {
-                                val start = sWL + (j * eW / 12f)
-                                val end = (sWL + ((j + 1) * eW / 12f) + 0.5f).coerceAtMost(fXL)
-                                if (end > start) {
-                                    clipRect(left = start, top = 0f, right = end, bottom = charBounds.height) { drawText(textLayoutResult = letterLayouts[i], color = expressiveAccent.copy(alpha = 1f - (j + 0.5f) / 12f)) }
+                        // Lapisan redup (dim alpha 0.3), lalu lapisan terang dibuka ramp
+                        // gradien dalam ruang indeks huruf, tepi lembut persis ytm-rs.
+                        drawText(textLayoutResult = letterLayouts[i], color = expressiveAccent.copy(alpha = focusedAlpha))
+                        if (wordItem != null) {
+                            val n = wordLenMap[i].coerceAtLeast(1).toFloat()
+                            val idxF = charInWordMap[i].toFloat()
+                            val strips = 16
+                            for (j in 0 until strips) {
+                                val x0 = charBounds.width * j / strips
+                                val x1 = charBounds.width * (j + 1) / strips
+                                val xMidFrac = (idxF + (j + 0.5f) / strips) / n
+                                val a = when {
+                                    xMidFrac <= rampStart -> 1f
+                                    xMidFrac >= rampEnd -> 0f
+                                    else -> 1f - (xMidFrac - rampStart) / (rampEnd - rampStart)
+                                }
+                                if (a > 0.001f) {
+                                    clipRect(left = x0, top = 0f, right = x1 + 0.5f, bottom = charBounds.height) {
+                                        drawText(textLayoutResult = letterLayouts[i], color = expressiveAccent.copy(alpha = a))
+                                    }
                                 }
                             }
                         }
