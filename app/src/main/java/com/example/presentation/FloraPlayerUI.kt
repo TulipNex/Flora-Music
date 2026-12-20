@@ -1113,11 +1113,37 @@ fun FullScreenLyricItem(
     otherColor: androidx.compose.ui.graphics.Color,
     lyricsAlignment: String,
     textAlign: TextAlign,
-    onSeekTo: (Long) -> Unit
+    onSeekTo: (Long) -> Unit,
+    distance: Int = 0
 ) {
+    // Adaptasi sistem lirik ytm-rs/Better Lyrics: opacity+blur bertingkat menurut
+    // jarak dari baris aktif, baris aktif scale 0.95 -> 1 dalam 166 ms, dan kata
+    // yang sudah dinyanyikan memudar kembali selama 0.5 detik.
+    val (ladderAlpha, ladderBlur) = when {
+        isActive -> 1f to 0f
+        distance <= 1 -> 0.86f to 1.1f
+        distance == 2 -> 0.6f to 2f
+        distance == 3 -> 0.38f to 3f
+        else -> 0.22f to 4f
+    }
+    val animatedAlpha by animateFloatAsState(
+        targetValue = ladderAlpha,
+        animationSpec = tween(durationMillis = 500, easing = LinearOutSlowInEasing),
+        label = "lyric_alpha"
+    )
+    val animatedBlur by animateFloatAsState(
+        targetValue = ladderBlur,
+        animationSpec = tween(durationMillis = 500, easing = LinearOutSlowInEasing),
+        label = "lyric_blur"
+    )
+    val animatedScale by animateFloatAsState(
+        targetValue = if (isActive) 1f else 0.95f,
+        animationSpec = tween(durationMillis = 166, easing = LinearOutSlowInEasing),
+        label = "lyric_scale"
+    )
     val animatedColor by animateColorAsState(
         targetValue = if (isActive) activeColor else otherColor,
-        animationSpec = tween(durationMillis = 250, easing = LinearOutSlowInEasing),
+        animationSpec = tween(durationMillis = 500, easing = LinearOutSlowInEasing),
         label = "lyric_color"
     )
 
@@ -1132,6 +1158,17 @@ fun FullScreenLyricItem(
     Box(
         modifier = Modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                alpha = animatedAlpha
+                scaleX = animatedScale
+                scaleY = animatedScale
+                transformOrigin = when (lyricsAlignment) {
+                    "LEFT" -> androidx.compose.ui.graphics.TransformOrigin(0f, 0.5f)
+                    "RIGHT" -> androidx.compose.ui.graphics.TransformOrigin(1f, 0.5f)
+                    else -> androidx.compose.ui.graphics.TransformOrigin(0.5f, 0.5f)
+                }
+            }
+            .blur(radius = animatedBlur.dp)
             .clip(RoundedCornerShape(8.dp))
             .clickable { onSeekTo(line.timestampMs) }
             .padding(vertical = 4.dp),
@@ -1331,8 +1368,18 @@ fun FullScreenLyricsView(
             }
             is LyricState.Synced -> {
                 val lines = state.lines
-                val activeIndex = remember(lines, playbackPosition) {
-                    LyricsParser.getActiveLineIndex(lines, playbackPosition)
+                // ytm-rs: jam dimajukan 150 ms (per kata) / 115 ms (per baris),
+                // scroll mendahului 0.5 detik dari jam itu.
+                val timingOffsetMs = remember(lines) {
+                    if (lines.any { it.words.isNotEmpty() }) 150L else 115L
+                }
+                val effectivePosition = playbackPosition + timingOffsetMs
+                val activeIndex = remember(lines, effectivePosition) {
+                    LyricsParser.getActiveLineIndex(lines, effectivePosition)
+                }
+                val scrollIndex = remember(lines, effectivePosition) {
+                    val idx = LyricsParser.getActiveLineIndex(lines, effectivePosition + 500L)
+                    if (idx == -1) 0 else idx
                 }
                 val activeIndexClean = if (activeIndex == -1) 0 else activeIndex
                 val activeLineIndices = remember(activeIndex, lines) {
@@ -1355,36 +1402,29 @@ fun FullScreenLyricsView(
                 val screenHeight = LocalConfiguration.current.screenHeightDp.dp
                 val verticalPadding = screenHeight * 0.48f
 
-                // Pause auto-scroll when user manually drags with finger; resume 3 seconds after drag release
+                // ytm-rs: scroll manual menghentikan auto-scroll, lanjut lagi setelah 25 detik
                 LaunchedEffect(isDragged) {
                     if (isDragged) {
                         userScrolledManually = true
                     } else if (userScrolledManually) {
-                        delay(3000)
+                        delay(25000)
                         userScrolledManually = false
                     }
                 }
 
-                // When song advances to the next lyric line, always resume auto-scroll if user is not holding the screen
-                LaunchedEffect(activeIndexClean) {
-                    if (!isDragged) {
-                        userScrolledManually = false
-                    }
-                }
-
-                LaunchedEffect(activeIndexClean, userScrolledManually, lyricsActivePosition) {
-                    if (!userScrolledManually && !isDragged && activeIndexClean in lines.indices) {
+                LaunchedEffect(scrollIndex, userScrolledManually, lyricsActivePosition) {
+                    if (!userScrolledManually && !isDragged && scrollIndex in lines.indices) {
                         val layoutInfo = listState.layoutInfo
                         val viewportStart = layoutInfo.viewportStartOffset
                         val viewportEnd = layoutInfo.viewportEndOffset
                         val viewportHeight = viewportEnd - viewportStart
                         if (viewportHeight <= 0) return@LaunchedEffect
 
-                        var itemInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.index == activeIndexClean }
+                        var itemInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.index == scrollIndex }
                         if (itemInfo == null) {
-                            listState.scrollToItem(activeIndexClean)
+                            listState.scrollToItem(scrollIndex)
                             yield()
-                            itemInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == activeIndexClean }
+                            itemInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == scrollIndex }
                         }
 
                         if (itemInfo != null) {
@@ -1397,7 +1437,10 @@ fun FullScreenLyricsView(
                             if (kotlin.math.abs(delta) > 2) {
                                 listState.animateScrollBy(
                                     value = delta.toFloat(),
-                                    animationSpec = tween(durationMillis = 350, easing = FastOutSlowInEasing)
+                                    animationSpec = tween(
+                                        durationMillis = 750,
+                                        easing = CubicBezierEasing(0.86f, 0f, 0.2f, 1f)
+                                    )
                                 )
                             }
                         }
@@ -1432,7 +1475,7 @@ fun FullScreenLyricsView(
                         FullScreenLyricItem(
                             line = line,
                             isActive = isAudioActive,
-                            playbackPosition = playbackPosition,
+                            playbackPosition = effectivePosition,
                             isPlaying = isPlaying,
                             customFontFamily = customFontFamily,
                             fontSize = itemFontSize,
@@ -1444,7 +1487,8 @@ fun FullScreenLyricsView(
                             onSeekTo = { targetPos ->
                                 userScrolledManually = false
                                 onSeekTo(targetPos)
-                            }
+                            },
+                            distance = kotlin.math.abs(listIndex - activeIndexClean)
                         )
                     }
                 }
@@ -1677,11 +1721,11 @@ fun SynchronizedLyricsLayout(
                         val viewportHeight = viewportEnd - viewportStart
                         if (viewportHeight <= 0) return@LaunchedEffect
 
-                        var itemInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.index == activeIndexClean }
+                        var itemInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.index == scrollIndex }
                         if (itemInfo == null) {
                             listState.scrollToItem(activeIndexClean)
                             yield()
-                            itemInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == activeIndexClean }
+                            itemInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == scrollIndex }
                         }
 
                         if (itemInfo != null) {
@@ -2841,7 +2885,8 @@ fun FloraWordLevelLyrics(
                     val charLp = if (wordItem != null) {
                         val sMs = wordItem.startTimeMs
                         val dur = (wordItem.endTimeMs - wordItem.startTimeMs).toDouble().coerceAtLeast(100.0)
-                        val wProg = (smoothPosition.toDouble() - sMs) / dur
+                        // Swipe ytm-rs: gradien -0.2..1.5 selama 1.6x durasi kata, mulai 10% lebih awal
+                        val wProg = -0.2 + 1.7 * ((smoothPosition.toDouble() - sMs + 0.1 * dur) / (1.6 * dur))
                         val cInW = charInWordMap[i].toDouble()
                         val wLen = wordLenMap[i].toDouble()
                         ((wProg - cInW / wLen) * wLen).coerceIn(0.0, 1.0).toFloat()
@@ -2882,7 +2927,8 @@ fun FloraWordLevelLyrics(
                     val charLp = if (wordItem != null) {
                         val sMs = wordItem.startTimeMs
                         val dur = (wordItem.endTimeMs - wordItem.startTimeMs).toDouble().coerceAtLeast(100.0)
-                        val wProg = (smoothPosition.toDouble() - sMs) / dur
+                        // Swipe ytm-rs: gradien -0.2..1.5 selama 1.6x durasi kata, mulai 10% lebih awal
+                        val wProg = -0.2 + 1.7 * ((smoothPosition.toDouble() - sMs + 0.1 * dur) / (1.6 * dur))
                         val cInW = charInWordMap[i].toDouble()
                         val wLen = wordLenMap[i].toDouble()
                         ((wProg - cInW / wLen) * wLen).coerceIn(0.0, 1.0).toFloat()
@@ -2945,7 +2991,7 @@ fun FloraWordLevelLyrics(
                             }
                         }
 
-                        translate(left = alignShift + lineCurrentPushes[lineIdx] + charBounds.left, top = charBounds.top + waveOffset)
+                        translate(left = alignShift + lineCurrentPushes[lineIdx] + charBounds.left, top = charBounds.top + waveOffset - kotlin.math.sin(charLp * kotlin.math.PI.toFloat()) * 2.dp.toPx())
                         if (wordIdx != -1) {
                             scale(
                                 charScaleX,
