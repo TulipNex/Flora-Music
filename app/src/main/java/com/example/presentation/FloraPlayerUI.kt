@@ -9,7 +9,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.animateScrollBy
@@ -48,10 +47,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
@@ -109,166 +104,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.graphics.toArgb
 import kotlinx.coroutines.isActive
-// Small process-wide cache: the full player leaves composition when
-// dismissed (and the activity recreates on rotation), so reopening it
-// re-downloaded the online cover / re-read the embedded artwork every
-// time and flashed the placeholder. Keyed like the player's remember
-// keys, so a cover edit (new URI or dateModified) misses. Capped by
-// total bytes; access-order eviction drops the oldest covers first.
-private val artworkBytesCache = java.util.LinkedHashMap<String, ByteArray>(8, 0.75f, true)
-private var artworkBytesCacheSize = 0
-private const val MAX_ARTWORK_CACHE_BYTES = 24 * 1024 * 1024
-
-private fun artworkCacheKey(song: Song): String =
-    "${song.path}|${song.customCoverUri}|${song.dateModified}"
-
-/** Artwork bytes for local files and online (http cover URL) songs alike. */
-private fun loadArtworkBytes(context: android.content.Context, song: Song): ByteArray? {
-    val cacheKey = artworkCacheKey(song)
-    synchronized(artworkBytesCache) {
-        artworkBytesCache[cacheKey]?.let { return it }
-    }
-    val bytes = loadArtworkBytesUncached(context, song)
-    if (bytes != null && bytes.size <= MAX_ARTWORK_CACHE_BYTES) {
-        synchronized(artworkBytesCache) {
-            artworkBytesCache.put(cacheKey, bytes)?.let { artworkBytesCacheSize -= it.size }
-            artworkBytesCacheSize += bytes.size
-            val iterator = artworkBytesCache.entries.iterator()
-            while (artworkBytesCacheSize > MAX_ARTWORK_CACHE_BYTES && iterator.hasNext()) {
-                val eldest = iterator.next()
-                if (eldest.key == cacheKey) break
-                artworkBytesCacheSize -= eldest.value.size
-                iterator.remove()
-            }
-        }
-    }
-    return bytes
-}
-
-private fun loadArtworkBytesUncached(context: android.content.Context, song: Song): ByteArray? {
-    val cover = song.customCoverUri
-    if (!cover.isNullOrEmpty()) {
-        try {
-            val bytes = if (cover.startsWith("http")) {
-                // Without timeouts a stalled cover download hangs forever
-                // and the player keeps the placeholder artwork.
-                val connection = java.net.URL(cover).openConnection().apply {
-                    connectTimeout = 10_000
-                    readTimeout = 10_000
-                }
-                connection.getInputStream().use { readArtworkCapped(it) }
-            } else {
-                context.contentResolver.openInputStream(android.net.Uri.parse(cover))?.use { readArtworkCapped(it) }
-            }
-            if (bytes != null) return bytes
-            // Oversized cover: fall through to embedded artwork
-            // instead of holding an unbounded download in memory.
-        } catch (e: Exception) {
-            // fall through to embedded artwork
-        }
-    }
-    if (song.path.startsWith("ytm://")) return null
-    return com.example.utils.MusicScanner.getArtworkBytes(song.path)
-}
-
-private const val MAX_ARTWORK_BYTES = 16 * 1024 * 1024
-
-private fun readArtworkCapped(input: java.io.InputStream): ByteArray? {
-    val out = java.io.ByteArrayOutputStream()
-    val buffer = ByteArray(64 * 1024)
-    while (true) {
-        val read = input.read(buffer)
-        if (read < 0) break
-        if (out.size() + read > MAX_ARTWORK_BYTES) return null
-        out.write(buffer, 0, read)
-    }
-    return out.toByteArray()
-}
-
-/**
- * Decode artwork downsampled to player size. Embedded/online covers
- * can be 4000x4000; decoding them at full size for a ~360dp image
- * (plus blur background and Palette) allocated tens of MB per song
- * change and could OOM on low-RAM phones.
- */
-private fun decodeArtworkBitmap(bytes: ByteArray): android.graphics.Bitmap? {
-    return try {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= 1024 && bounds.outHeight / (sample * 2) >= 1024) {
-            sample *= 2
-        }
-        BitmapFactory.decodeByteArray(
-            bytes, 0, bytes.size,
-            BitmapFactory.Options().apply { inSampleSize = sample }
-        )
-    } catch (e: Exception) {
-        null
-    } catch (e: OutOfMemoryError) {
-        null
-    }
-}
-
-/**
- * Palette colors from a dark cover (near-black dominant, no vibrant
- * swatch) made the active lyric line dark-on-dark over the blurred
- * artwork background, which is the default lyrics color mode.
- * Blend toward white until the color reads on that background.
- */
-internal fun Color.readableOnDarkBackground(): Color {
-    val luminance = 0.2126f * red + 0.7152f * green + 0.0722f * blue
-    if (luminance >= 0.35f) return this
-    val t = if (luminance < 0.15f) 0.7f else 0.45f
-    return Color(
-        red = red + (1f - red) * t,
-        green = green + (1f - green) * t,
-        blue = blue + (1f - blue) * t,
-        alpha = alpha
-    )
-}
-
-/** External controllers can set speeds like 1.3333333; the footer
- *  button printed the raw Float and overflowed. */
-private fun formatPlaybackSpeed(speed: Float): String {
-    if (speed % 1f == 0f) return "${speed.toInt()}.0x"
-    val trimmed = String.format(java.util.Locale.US, "%.2f", speed)
-        .trimEnd('0').trimEnd('.')
-    return "${trimmed}x"
-}
-
-/**
- * Load a user-picked lyrics font. Called off the main thread: the
- * URI can point at a slow document provider, and opening it during
- * composition froze the player. The descriptor is closed even when
- * building the typeface throws (it leaked before).
- */
-private fun loadCustomFontFamily(
-    context: android.content.Context,
-    uriString: String
-): androidx.compose.ui.text.font.FontFamily? {
-    return try {
-        val uri = android.net.Uri.parse(uriString)
-        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-            val typeface = android.graphics.Typeface.Builder(pfd.fileDescriptor).build()
-            if (typeface != null) androidx.compose.ui.text.font.FontFamily(typeface) else null
-        }
-    } catch (e: Throwable) {
-        null
-    }
-}
-
-private fun presetFontFamily(name: String): androidx.compose.ui.text.font.FontFamily {
-    return when (name) {
-        "SERIF" -> androidx.compose.ui.text.font.FontFamily.Serif
-        "MONOSPACE" -> androidx.compose.ui.text.font.FontFamily.Monospace
-        "SANS_SERIF" -> androidx.compose.ui.text.font.FontFamily.SansSerif
-        "CURSIVE" -> androidx.compose.ui.text.font.FontFamily.Cursive
-        else -> androidx.compose.ui.text.font.FontFamily.Default
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FullPlayerScreen(
@@ -278,11 +113,6 @@ fun FullPlayerScreen(
 ) {
     val currentSong by viewModel.playerController.currentSong.collectAsState()
     val isPlaying by viewModel.playerController.isPlaying.collectAsState()
-    // Play intent: the play/pause button must follow this, not
-    // isPlaying, or pausing a buffering/resolving song shows no
-    // feedback (spinner forever) even though the tap worked.
-    val playWhenReady by viewModel.playerController.playWhenReady.collectAsState()
-    val isBuffering by viewModel.playerController.isBuffering.collectAsState()
     val playbackPosition by viewModel.playerController.playbackPosition.collectAsState()
     val duration by viewModel.playerController.duration.collectAsState()
     
@@ -290,8 +120,6 @@ fun FullPlayerScreen(
     val repeatMode by viewModel.playerController.repeatMode.collectAsState()
     val playbackSpeed by viewModel.playerController.playbackSpeed.collectAsState()
     val sleepTimerVal by viewModel.playerController.sleepTimerSecondsLeft.collectAsState()
-    val sleepTimerWaiting by viewModel.playerController.sleepTimerWaitingForSongEnd.collectAsState()
-    val sleepTimerWaitUntilFinished by viewModel.playerController.sleepTimerWaitUntilFinished.collectAsState()
 
 
     var showSpeedDialog by rememberSaveable { mutableStateOf(false) }
@@ -305,44 +133,46 @@ fun FullPlayerScreen(
     }
 
     if (currentSong == null) {
-        LaunchedEffect(Unit) { onDismiss() }
+        onDismiss()
         return
     }
 
     val song = currentSong!!
 
-    // While dragging, the slider follows the finger and the seek is only
-    // sent on release: seeking on every movement reopens the online
-    // stream dozens of times and fights the position updates.
-    var sliderDragRatio by remember(song.id) { mutableStateOf<Float?>(null) }
-
     val contextLocal = LocalContext.current
     var songArtBytes by remember(song.path, song.customCoverUri, song.dateModified) { mutableStateOf<ByteArray?>(null) }
     LaunchedEffect(song.path, song.customCoverUri, song.dateModified) {
         songArtBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            loadArtworkBytes(contextLocal, song)
+            if (!song.customCoverUri.isNullOrEmpty()) {
+                try {
+                    contextLocal.contentResolver.openInputStream(Uri.parse(song.customCoverUri))?.use { it.readBytes() }
+                } catch(e: Exception) {
+                    MusicScanner.getArtworkBytes(song.path)
+                }
+            } else {
+                MusicScanner.getArtworkBytes(song.path)
+            }
         }
     }
-    // Keyed by song so the previous song's artwork never shows under the
-    // new title while the new cover loads.
-    var artBitmap by remember(song.path, song.customCoverUri) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var artBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(songArtBytes) {
         if (songArtBytes != null) {
             artBitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                decodeArtworkBitmap(songArtBytes!!)
+                try {
+                    BitmapFactory.decodeByteArray(songArtBytes!!, 0, songArtBytes!!.size)
+                } catch (e: Exception) {
+                    null
+                }
             }
         } else {
             artBitmap = null
         }
     }
     
-    var artDominantColor by remember(song.path, song.customCoverUri) { mutableStateOf<androidx.compose.ui.graphics.Color?>(null) }
+    var artDominantColor by remember { mutableStateOf<androidx.compose.ui.graphics.Color?>(null) }
     LaunchedEffect(artBitmap) {
         if (artBitmap != null) {
-            // Assign after withContext returns: assigning inside it
-            // let a cancelled computation for the previous song
-            // overwrite this song's color.
-            artDominantColor = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 try {
                     val palette = androidx.palette.graphics.Palette.from(artBitmap!!).generate()
                     val vibrant = palette.vibrantSwatch
@@ -350,9 +180,9 @@ fun FullPlayerScreen(
                     val dominant = palette.dominantSwatch
                     
                     val colorInt = lightVibrant?.rgb ?: vibrant?.rgb ?: dominant?.rgb ?: android.graphics.Color.WHITE
-                    androidx.compose.ui.graphics.Color(colorInt)
+                    artDominantColor = androidx.compose.ui.graphics.Color(colorInt)
                 } catch (e: Exception) {
-                    androidx.compose.ui.graphics.Color.White
+                    artDominantColor = androidx.compose.ui.graphics.Color.White
                 }
             }
         } else {
@@ -361,7 +191,7 @@ fun FullPlayerScreen(
     }
 
     val scaleState by animateFloatAsState(
-        targetValue = if (playWhenReady) 1.0f else 0.9f,
+        targetValue = if (isPlaying) 1.0f else 0.9f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioLowBouncy,
             stiffness = Spring.StiffnessLow
@@ -428,25 +258,7 @@ fun FullPlayerScreen(
             label = "playerUiAlpha"
         )
         Box(modifier = Modifier.fillMaxSize()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = playerUiAlpha }
-                    // Touch blocking lives on the overlays themselves
-                    // (Main-pass consumption after their own children):
-                    // consuming here in the Initial pass ran before the
-                    // lyrics overlay's close/play/line taps, which are
-                    // Main-pass, and could swallow them too. Semantics
-                    // still clear here so TalkBack cannot reach the
-                    // covered controls while lyrics/editor are open.
-                    .then(
-                        if (showLyricsView || showMetaDetailsDialog) {
-                            Modifier.clearAndSetSemantics { }
-                        } else {
-                            Modifier
-                        }
-                    )
-            ) {
+            Box(modifier = Modifier.fillMaxSize().graphicsLayer { alpha = playerUiAlpha }) {
                 val configuration = LocalConfiguration.current
             val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -488,12 +300,8 @@ fun FullPlayerScreen(
                                 color = EmeraldGreen,
                                 letterSpacing = 2.sp
                             )
-                            if (!song.path.startsWith("ytm://")) {
-                                IconButton(onClick = { showMetaDetailsDialog = true }) {
-                                    Icon(Icons.Default.Info, contentDescription = "Details", tint = Color.White, modifier = Modifier.size(20.dp))
-                                }
-                            } else {
-                                Spacer(modifier = Modifier.size(48.dp))
+                            IconButton(onClick = { showMetaDetailsDialog = true }) {
+                                Icon(Icons.Default.Info, contentDescription = "Details", tint = Color.White, modifier = Modifier.size(20.dp))
                             }
                         }
 
@@ -513,9 +321,7 @@ fun FullPlayerScreen(
                                     }
                                     .clickable(
                                         interactionSource = remember { MutableInteractionSource() },
-                                        indication = null,
-                                        role = Role.Button,
-                                        onClickLabel = "Buka lirik"
+                                        indication = null
                                     ) { showLyricsView = true },
                                 contentAlignment = Alignment.Center
                             ) {
@@ -597,7 +403,7 @@ fun FullPlayerScreen(
                                         ) {
                                             Icon(
                                                 imageVector = if (song.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                                contentDescription = if (song.isFavorite) "Hapus dari favorit" else "Tambah ke favorit",
+                                                contentDescription = "Favorite",
                                                 tint = if (song.isFavorite) EmeraldGreen else Color.White,
                                                 modifier = Modifier.size(20.dp)
                                             )
@@ -638,19 +444,12 @@ fun FullPlayerScreen(
                     ) {
                         val ratio = if (duration > 0) playbackPosition.toFloat() / duration.toFloat() else 0f
                         Slider(
-                            // Disabled while duration is unknown: the
-                            // thumb snapped back to 0 and TalkBack
-                            // still offered adjustments that did nothing.
-                            enabled = duration > 0,
-                            value = (sliderDragRatio ?: ratio).coerceIn(0f, 1f),
+                            value = ratio.coerceIn(0f, 1f),
                             onValueChange = { targetRatio ->
-                                if (duration > 0) sliderDragRatio = targetRatio
-                            },
-                            onValueChangeFinished = {
-                                sliderDragRatio?.let { targetRatio ->
-                                    viewModel.playerController.seekTo((targetRatio * duration).toLong())
+                                if (duration > 0) {
+                                    val targetPos = (targetRatio * duration).toLong()
+                                    viewModel.playerController.seekTo(targetPos)
                                 }
-                                sliderDragRatio = null
                             },
                             colors = SliderDefaults.colors(
                                 thumbColor = EmeraldLight,
@@ -713,8 +512,8 @@ fun FullPlayerScreen(
                                 .padding(horizontal = 4.dp),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(formatDuration((sliderDragRatio?.let { (it * duration).toLong() } ?: playbackPosition).let { if (duration > 0) it.coerceAtMost(duration) else it }), color = TextSecondary, fontSize = 11.sp)
-                            Text(if (duration > 0) formatDuration(duration) else "--:--", color = TextSecondary, fontSize = 11.sp)
+                            Text(formatDuration(playbackPosition), color = TextSecondary, fontSize = 11.sp)
+                            Text(formatDuration(duration), color = TextSecondary, fontSize = 11.sp)
                         }
 
                         Spacer(modifier = Modifier.height(12.dp))
@@ -731,7 +530,7 @@ fun FullPlayerScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Shuffle,
-                                        contentDescription = if (shuffleMode) "Acak: nyala" else "Acak: mati",
+                                        contentDescription = "Shuffle",
                                         tint = if (shuffleMode) EmeraldGreen else Color.White.copy(alpha = 0.6f),
                                         modifier = Modifier.size(24.dp)
                                     )
@@ -758,23 +557,15 @@ fun FullPlayerScreen(
                                         .size(56.dp)
                                         .clip(CircleShape)
                                         .background(EmeraldGreen)
-                                        .clickable(role = Role.Button, onClickLabel = if (playWhenReady) "Jeda" else "Putar") { viewModel.playerController.togglePlay() },
+                                        .clickable { viewModel.playerController.togglePlay() },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    if (isBuffering && playWhenReady) {
-                                        CircularProgressIndicator(
-                                            color = SoftWhite,
-                                            modifier = Modifier.size(26.dp),
-                                            strokeWidth = 3.dp
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = if (playWhenReady) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                            contentDescription = if (playWhenReady) "Jeda" else "Putar",
-                                            tint = SoftWhite,
-                                            modifier = Modifier.size(30.dp)
-                                        )
-                                    }
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                        contentDescription = "Play/Pause",
+                                        tint = SoftWhite,
+                                        modifier = Modifier.size(30.dp)
+                                    )
                                 }
                             }
 
@@ -800,7 +591,7 @@ fun FullPlayerScreen(
                                 ) {
                                     Icon(
                                         imageVector = if (repeatMode == androidx.media3.common.Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
-                                        contentDescription = when (repeatMode) { androidx.media3.common.Player.REPEAT_MODE_ONE -> "Ulang: satu lagu"; androidx.media3.common.Player.REPEAT_MODE_ALL -> "Ulang: semua"; else -> "Ulang: mati" },
+                                        contentDescription = "Repeat",
                                         tint = repeatIconColor,
                                         modifier = Modifier.size(24.dp)
                                     )
@@ -820,7 +611,7 @@ fun FullPlayerScreen(
                                 onClick = { showLyricsView = true },
                                 colors = ButtonDefaults.buttonColors(containerColor = CardSlate),
                                 shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier.weight(1f).heightIn(min = 32.dp).testTag("lyrics_toggle")
+                                modifier = Modifier.weight(1f).height(32.dp).testTag("lyrics_toggle")
                             ) {
                                 Text("Lirik", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = EmeraldLight)
                             }
@@ -829,7 +620,7 @@ fun FullPlayerScreen(
                                 onClick = { showQueueDialog = true },
                                 colors = ButtonDefaults.buttonColors(containerColor = CardSlate),
                                 shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier.weight(1f).heightIn(min = 32.dp)
+                                modifier = Modifier.weight(1f).height(32.dp)
                             ) {
                                 Text("Antrian", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = EmeraldLight)
                             }
@@ -838,27 +629,13 @@ fun FullPlayerScreen(
                                 onClick = { showTimerDialog = true },
                                 colors = ButtonDefaults.buttonColors(containerColor = CardSlate),
                                 shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier.weight(1f).heightIn(min = 32.dp)
+                                modifier = Modifier.weight(1f).height(32.dp)
                             ) {
                                 Text(
-                                    text = if (sleepTimerVal != null) if (sleepTimerVal!! >= 3600) String.format("%02d:%02d:%02d", sleepTimerVal!! / 3600, (sleepTimerVal!! % 3600) / 60, sleepTimerVal!! % 60) else String.format("%02d:%02d", sleepTimerVal!! / 60, sleepTimerVal!! % 60) else if (sleepTimerWaiting) "Menunggu" else "Timer",
+                                    text = if (sleepTimerVal != null) if (sleepTimerVal!! >= 3600) String.format("%02d:%02d:%02d", sleepTimerVal!! / 3600, (sleepTimerVal!! % 3600) / 60, sleepTimerVal!! % 60) else String.format("%02d:%02d", sleepTimerVal!! / 60, sleepTimerVal!! % 60) else "Timer",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (sleepTimerVal != null || sleepTimerWaiting) EmeraldGreen else EmeraldLight
-                                )
-                            }
-
-                            Button(
-                                onClick = { showSpeedDialog = true },
-                                colors = ButtonDefaults.buttonColors(containerColor = CardSlate),
-                                shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier.weight(1f).heightIn(min = 32.dp)
-                            ) {
-                                Text(
-                                    text = formatPlaybackSpeed(playbackSpeed),
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (playbackSpeed != 1.0f) EmeraldGreen else EmeraldLight
+                                    color = if (sleepTimerVal != null) EmeraldGreen else EmeraldLight
                                 )
                             }
                         }
@@ -897,12 +674,8 @@ fun FullPlayerScreen(
                             letterSpacing = 2.sp
                         )
 
-                        if (!song.path.startsWith("ytm://")) {
-                            IconButton(onClick = { showMetaDetailsDialog = true }) {
-                                Icon(Icons.Default.Info, contentDescription = "Details", tint = Color.White)
-                            }
-                        } else {
-                            Spacer(modifier = Modifier.size(48.dp))
+                        IconButton(onClick = { showMetaDetailsDialog = true }) {
+                            Icon(Icons.Default.Info, contentDescription = "Details", tint = Color.White)
                         }
                     }
 
@@ -924,9 +697,7 @@ fun FullPlayerScreen(
                                 }
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                    role = Role.Button,
-                                    onClickLabel = "Buka lirik"
+                                    indication = null
                                 ) { showLyricsView = true },
                             contentAlignment = Alignment.Center
                         ) {
@@ -988,7 +759,7 @@ fun FullPlayerScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 82.dp)
+                            .height(82.dp)
                             .padding(start = 10.dp, end = 4.dp),
                         verticalAlignment = Alignment.Top
                     ) {
@@ -1022,12 +793,12 @@ fun FullPlayerScreen(
                                 modifier = Modifier
                                     .size(28.dp)
                                     .clip(CircleShape)
-                                    .clickable(role = Role.Button, onClickLabel = if (song.isFavorite) "Hapus dari favorit" else "Tambah ke favorit") { viewModel.toggleFavorite(song) },
+                                    .clickable { viewModel.toggleFavorite(song) },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = if (song.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                    contentDescription = if (song.isFavorite) "Hapus dari favorit" else "Tambah ke favorit",
+                                    contentDescription = "Favorite",
                                     tint = if (song.isFavorite) EmeraldGreen else Color.White,
                                     modifier = Modifier.size(24.dp)
                                 )
@@ -1037,7 +808,7 @@ fun FullPlayerScreen(
                                 modifier = Modifier
                                     .size(28.dp)
                                     .clip(CircleShape)
-                                    .clickable(role = Role.Button, onClickLabel = "Tambah ke playlist") { onAddToPlaylist(song) },
+                                    .clickable { onAddToPlaylist(song) },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
@@ -1055,16 +826,12 @@ fun FullPlayerScreen(
                     // PREMIUM MINIMALIST PROGRESS SLIDER & TIMER
                     val ratio = if (duration > 0) playbackPosition.toFloat() / duration.toFloat() else 0f
                     Slider(
-                        enabled = duration > 0,
-                        value = (sliderDragRatio ?: ratio).coerceIn(0f, 1f),
+                        value = ratio.coerceIn(0f, 1f),
                         onValueChange = { targetRatio ->
-                            if (duration > 0) sliderDragRatio = targetRatio
-                        },
-                        onValueChangeFinished = {
-                            sliderDragRatio?.let { targetRatio ->
-                                viewModel.playerController.seekTo((targetRatio * duration).toLong())
+                            if (duration > 0) {
+                                val targetPos = (targetRatio * duration).toLong()
+                                viewModel.playerController.seekTo(targetPos)
                             }
-                            sliderDragRatio = null
                         },
                         colors = SliderDefaults.colors(
                             thumbColor = EmeraldLight,
@@ -1128,8 +895,8 @@ fun FullPlayerScreen(
                             .padding(horizontal = 10.dp, vertical = 2.dp),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text(formatDuration((sliderDragRatio?.let { (it * duration).toLong() } ?: playbackPosition).let { if (duration > 0) it.coerceAtMost(duration) else it }), color = TextSecondary, fontSize = 12.sp)
-                        Text(if (duration > 0) formatDuration(duration) else "--:--", color = TextSecondary, fontSize = 12.sp)
+                        Text(formatDuration(playbackPosition), color = TextSecondary, fontSize = 12.sp)
+                        Text(formatDuration(duration), color = TextSecondary, fontSize = 12.sp)
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -1146,7 +913,7 @@ fun FullPlayerScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Shuffle,
-                                    contentDescription = if (shuffleMode) "Acak: nyala" else "Acak: mati",
+                                    contentDescription = "Shuffle",
                                     tint = if (shuffleMode) EmeraldGreen else Color.White.copy(alpha = 0.6f),
                                     modifier = Modifier.size(24.dp)
                                 )
@@ -1174,18 +941,15 @@ fun FullPlayerScreen(
                                     .size(60.dp)
                                     .clip(CircleShape)
                                     .background(EmeraldGreen)
-                                    .bounceClick(role = Role.Button, onClickLabel = if (playWhenReady) "Jeda" else "Putar") { viewModel.playerController.togglePlay() },
+                                    .bounceClick { viewModel.playerController.togglePlay() },
                                 contentAlignment = Alignment.Center
                             ) {
-                                if (isBuffering && playWhenReady) {
-
-                                    CircularProgressIndicator(color = SoftWhite, modifier = Modifier.size(26.dp), strokeWidth = 3.dp)
-
-                                } else {
-
-                                    Icon(imageVector = if (playWhenReady) Icons.Default.Pause else Icons.Default.PlayArrow, contentDescription = if (playWhenReady) "Jeda" else "Putar", tint = SoftWhite, modifier = Modifier.size(32.dp))
-
-                                }
+                                Icon(
+                                    imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = "Play/Pause",
+                                    tint = SoftWhite,
+                                    modifier = Modifier.size(32.dp)
+                                )
                             }
                         }
 
@@ -1211,7 +975,7 @@ fun FullPlayerScreen(
                             ) {
                                 Icon(
                                     imageVector = if (repeatMode == androidx.media3.common.Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
-                                    contentDescription = when (repeatMode) { androidx.media3.common.Player.REPEAT_MODE_ONE -> "Ulang: satu lagu"; androidx.media3.common.Player.REPEAT_MODE_ALL -> "Ulang: semua"; else -> "Ulang: mati" },
+                                    contentDescription = "Repeat",
                                     tint = repeatIconColor,
                                     modifier = Modifier.size(24.dp)
                                 )
@@ -1233,7 +997,7 @@ fun FullPlayerScreen(
                             onClick = { showLyricsView = true },
                             colors = ButtonDefaults.buttonColors(containerColor = CardSlate),
                             shape = RoundedCornerShape(20.dp),
-                            modifier = Modifier.weight(1f).heightIn(min = 38.dp).testTag("lyrics_toggle")
+                            modifier = Modifier.weight(1f).height(38.dp).testTag("lyrics_toggle")
                         ) {
                             Text("Lirik", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = EmeraldLight)
                         }
@@ -1242,7 +1006,7 @@ fun FullPlayerScreen(
                             onClick = { showQueueDialog = true },
                             colors = ButtonDefaults.buttonColors(containerColor = CardSlate),
                             shape = RoundedCornerShape(20.dp),
-                            modifier = Modifier.weight(1f).heightIn(min = 38.dp)
+                            modifier = Modifier.weight(1f).height(38.dp)
                         ) {
                             Text("Antrian", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = EmeraldLight)
                         }
@@ -1251,27 +1015,13 @@ fun FullPlayerScreen(
                             onClick = { showTimerDialog = true },
                             colors = ButtonDefaults.buttonColors(containerColor = CardSlate),
                             shape = RoundedCornerShape(20.dp),
-                            modifier = Modifier.weight(1f).heightIn(min = 38.dp)
+                            modifier = Modifier.weight(1f).height(38.dp)
                         ) {
                             Text(
-                                text = if (sleepTimerVal != null) if (sleepTimerVal!! >= 3600) String.format("%02d:%02d:%02d", sleepTimerVal!! / 3600, (sleepTimerVal!! % 3600) / 60, sleepTimerVal!! % 60) else String.format("%02d:%02d", sleepTimerVal!! / 60, sleepTimerVal!! % 60) else if (sleepTimerWaiting) "Menunggu" else "Timer",
+                                text = if (sleepTimerVal != null) if (sleepTimerVal!! >= 3600) String.format("%02d:%02d:%02d", sleepTimerVal!! / 3600, (sleepTimerVal!! % 3600) / 60, sleepTimerVal!! % 60) else String.format("%02d:%02d", sleepTimerVal!! / 60, sleepTimerVal!! % 60) else "Timer",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (sleepTimerVal != null || sleepTimerWaiting) EmeraldGreen else EmeraldLight
-                            )
-                        }
-
-                        Button(
-                            onClick = { showSpeedDialog = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = CardSlate),
-                            shape = RoundedCornerShape(20.dp),
-                            modifier = Modifier.weight(1f).heightIn(min = 38.dp)
-                        ) {
-                            Text(
-                                text = formatPlaybackSpeed(playbackSpeed),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (playbackSpeed != 1.0f) EmeraldGreen else EmeraldLight
+                                color = if (sleepTimerVal != null) EmeraldGreen else EmeraldLight
                             )
                         }
                     }
@@ -1291,7 +1041,6 @@ fun FullPlayerScreen(
                     viewModel = viewModel,
                     song = song,
                     isPlaying = isPlaying,
-                    playWhenReady = playWhenReady,
                     playbackPosition = playbackPosition,
                     artBitmap = artBitmap,
                     artDominantColor = artDominantColor,
@@ -1315,14 +1064,11 @@ fun FullPlayerScreen(
 
     if (showQueueDialog) {
         val queue by viewModel.playerController.queue.collectAsState()
-        val currentIndex by viewModel.playerController.currentIndex.collectAsState()
         QueueDialog(
             queue = queue,
-            currentIndex = currentIndex,
-            onSongClick = { index ->
-                // By index, not song id: a duplicate entry elsewhere
-                // in the queue is a different position to jump to.
-                if (index != currentIndex) viewModel.playerController.playAt(index)
+            currentSong = song,
+            onSongClick = { s -> 
+                viewModel.playerController.play(s, queue) 
                 showQueueDialog = false
             },
             onDismiss = { showQueueDialog = false }
@@ -1332,8 +1078,6 @@ fun FullPlayerScreen(
     if (showTimerDialog) {
         SleepTimerPresetsDialog(
             currentMinutes = sleepTimerVal,
-            waitingForSongEnd = sleepTimerWaiting,
-            currentWaitUntilFinished = sleepTimerWaitUntilFinished,
             onTimerSelect = { duration, waitUntilFinished ->
                 viewModel.playerController.startSleepTimer(duration, waitUntilFinished)
                 showTimerDialog = false
@@ -1369,7 +1113,6 @@ fun FullScreenLyricItem(
     otherColor: androidx.compose.ui.graphics.Color,
     lyricsAlignment: String,
     textAlign: TextAlign,
-    playbackSpeed: Float = 1f,
     onSeekTo: (Long) -> Unit
 ) {
     val animatedColor by animateColorAsState(
@@ -1405,7 +1148,6 @@ fun FullScreenLyricItem(
                 isActiveLine = true,
                 playbackPosition = playbackPosition,
                 isPlaying = isPlaying,
-                playbackSpeed = playbackSpeed,
                 lyricStyle = TextStyle(
                     fontFamily = customFontFamily,
                     fontSize = fontSize,
@@ -1441,7 +1183,6 @@ fun FullScreenLyricsView(
     viewModel: MusicViewModel,
     song: Song,
     isPlaying: Boolean,
-    playWhenReady: Boolean,
     playbackPosition: Long,
     artBitmap: android.graphics.Bitmap?,
     artDominantColor: androidx.compose.ui.graphics.Color?,
@@ -1450,13 +1191,13 @@ fun FullScreenLyricsView(
     onCloseLyrics: () -> Unit
 ) {
     val contextLocal = LocalContext.current
-    var parsedLyrics by remember(song.path) { mutableStateOf<LyricState>(LyricState.Loading) }
-    LaunchedEffect(song.path, song.title, song.artist, song.lyricsSynced, song.lyricsEmbedded) {
+    var parsedLyrics by remember(song.id) { mutableStateOf<LyricState>(LyricState.Loading) }
+    LaunchedEffect(song.id, song.lyricsSynced, song.lyricsEmbedded) {
         try {
             val database = com.example.database.MusicDatabase.getDatabase(contextLocal)
             val repo = com.example.data.repository.LyricsRepository(contextLocal, database.lyricsDao())
             parsedLyrics = LyricState.Loading
-            val data = if (com.example.online.YouTubeMusicClient.isOnline(song)) repo.getLyricsChosen(song) else repo.getLyrics(song)
+            val data = repo.getLyrics(song)
             if (data != null && data.lyrics.isNotEmpty()) {
                 parsedLyrics = if (data.synced) {
                     LyricState.Synced(data.lyrics)
@@ -1467,15 +1208,11 @@ fun FullScreenLyricsView(
                 parsedLyrics = LyricState.None
             }
         } catch (e: Exception) {
-            // Cancellation means the song changed; swallowing it set
-            // parsedLyrics=None over the new song's lyrics.
-            if (e is kotlinx.coroutines.CancellationException) throw e
             android.util.Log.e("FullScreenLyricsView", "Error fetching lyrics", e)
             parsedLyrics = LyricState.None
         }
     }
 
-    val playbackSpeed by viewModel.playerController.playbackSpeed.collectAsState()
     val lyricsAlignment by viewModel.lyricsAlignment.collectAsState()
     val lyricsActivePosition by viewModel.lyricsActivePosition.collectAsState()
     val lyricsActiveFontSize by viewModel.lyricsActiveFontSize.collectAsState()
@@ -1492,23 +1229,31 @@ fun FullScreenLyricsView(
     val lyricsFontFamily by viewModel.lyricsFontFamily.collectAsState()
     val lyricsCustomFontUri by viewModel.lyricsCustomFontUri.collectAsState()
     
-    // Custom font loads off the main thread (slow document
-    // providers froze composition; the descriptor also leaked when
-    // building the typeface threw). Presets apply immediately.
-    var customFontFamily by remember(lyricsFontFamily, lyricsCustomFontUri) {
-        mutableStateOf(
-            if (lyricsFontFamily == "CUSTOM") {
-                androidx.compose.ui.text.font.FontFamily.Default
-            } else {
-                presetFontFamily(lyricsFontFamily)
-            }
-        )
-    }
-    LaunchedEffect(lyricsFontFamily, lyricsCustomFontUri) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val customFontFamily = remember(lyricsFontFamily, lyricsCustomFontUri) {
         if (lyricsFontFamily == "CUSTOM" && lyricsCustomFontUri.isNotEmpty()) {
-            customFontFamily = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                loadCustomFontFamily(contextLocal, lyricsCustomFontUri)
+            try {
+                val uri = android.net.Uri.parse(lyricsCustomFontUri)
+                val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                if (pfd != null) {
+                    val typeface = android.graphics.Typeface.Builder(pfd.fileDescriptor).build()
+                    pfd.close()
+                    if (typeface != null) {
+                        androidx.compose.ui.text.font.FontFamily(typeface)
+                    } else null
+                } else null
+            } catch (e: Throwable) {
+                e.printStackTrace()
+                null
             } ?: androidx.compose.ui.text.font.FontFamily.Default
+        } else {
+            when (lyricsFontFamily) {
+                "SERIF" -> androidx.compose.ui.text.font.FontFamily.Serif
+                "MONOSPACE" -> androidx.compose.ui.text.font.FontFamily.Monospace
+                "SANS_SERIF" -> androidx.compose.ui.text.font.FontFamily.SansSerif
+                "CURSIVE" -> androidx.compose.ui.text.font.FontFamily.Cursive
+                else -> androidx.compose.ui.text.font.FontFamily.Default
+            }
         }
     }
 
@@ -1524,15 +1269,14 @@ fun FullScreenLyricsView(
         else -> Alignment.CenterHorizontally
     }
 
-    val readableDominant = artDominantColor?.readableOnDarkBackground()
     val activeColor = if (lyricsUseDominantColor) {
-        readableDominant ?: androidx.compose.ui.graphics.Color.White
+        artDominantColor ?: androidx.compose.ui.graphics.Color.White
     } else {
         try { androidx.compose.ui.graphics.Color(android.graphics.Color.parseColor(lyricsActiveFontColor)) } catch(e: Exception) { androidx.compose.ui.graphics.Color.White }
     }
     
     val otherColor = if (lyricsUseDominantColor) {
-        (readableDominant ?: androidx.compose.ui.graphics.Color.White).copy(alpha = 0.5f)
+        (artDominantColor ?: androidx.compose.ui.graphics.Color.White).copy(alpha = 0.5f)
     } else {
         try { androidx.compose.ui.graphics.Color(android.graphics.Color.parseColor(lyricsOtherFontColor)) } catch(e: Exception) { androidx.compose.ui.graphics.Color.White.copy(alpha = 0.5f) }
     }
@@ -1540,21 +1284,6 @@ fun FullScreenLyricsView(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            // Consume whatever this overlay's children did not, in
-            // the Main pass (children first): transparent areas
-            // (loading / no-lyrics states especially) otherwise let
-            // taps fall through to the invisible slider and buttons
-            // below. Before the padding modifiers so the status /
-            // navigation bar strips are covered too.
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        awaitPointerEvent(
-                            androidx.compose.ui.input.pointer.PointerEventPass.Main
-                        ).changes.forEach { it.consume() }
-                    }
-                }
-            }
             .statusBarsPadding()
             .navigationBarsPadding(),
         contentAlignment = Alignment.Center
@@ -1582,24 +1311,18 @@ fun FullScreenLyricsView(
             is LyricState.Static -> {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    // Bottom padding clears the floating play button,
-                    // which covered the last lines of plain lyrics.
-                    contentPadding = PaddingValues(top = 24.dp, bottom = 96.dp),
-                    horizontalAlignment = colAlign
-                    // No Arrangement.Center: with lyrics taller than
-                    // the screen it pushed the first lines above the
-                    // viewport where scrolling could not reach them.
+                    contentPadding = PaddingValues(vertical = 24.dp),
+                    horizontalAlignment = colAlign,
+                    verticalArrangement = Arrangement.Center
                 ) {
                     item {
                         Text(
                             text = state.text,
                             fontFamily = customFontFamily,
-                            // Plain lyrics ignored the lyrics font
-                            // size/color settings synced lyrics obey.
-                            fontSize = lyricsOtherFontSize.sp,
-                            color = otherColor.copy(alpha = 0.9f),
+                            fontSize = 18.sp,
+                            color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.9f),
                             fontWeight = FontWeight.Medium,
-                            lineHeight = (lyricsOtherFontSize * lyricsLineHeightMultiplier).sp,
+                            lineHeight = 32.sp,
                             textAlign = align,
                             modifier = Modifier.fillMaxWidth().padding(horizontal = lyricsMargin.dp)
                         )
@@ -1642,10 +1365,12 @@ fun FullScreenLyricsView(
                     }
                 }
 
-                // No resume on line change: that yanked the list back
-                // at the next line (often <3s), making the 3-second
-                // resume after a manual scroll unreachable and
-                // browsing ahead in the lyrics impossible.
+                // When song advances to the next lyric line, always resume auto-scroll if user is not holding the screen
+                LaunchedEffect(activeIndexClean) {
+                    if (!isDragged) {
+                        userScrolledManually = false
+                    }
+                }
 
                 LaunchedEffect(activeIndexClean, userScrolledManually, lyricsActivePosition) {
                     if (!userScrolledManually && !isDragged && activeIndexClean in lines.indices) {
@@ -1716,7 +1441,6 @@ fun FullScreenLyricsView(
                             otherColor = otherColor,
                             lyricsAlignment = lyricsAlignment,
                             textAlign = align,
-                            playbackSpeed = playbackSpeed,
                             onSeekTo = { targetPos ->
                                 userScrolledManually = false
                                 onSeekTo(targetPos)
@@ -1725,41 +1449,6 @@ fun FullScreenLyricsView(
                     }
                 }
             }
-        }
-
-        // The overlay previously had no controls at all (the close and
-        // play/pause callbacks were never used): system Back was the
-        // only way out and playback could not be paused from here.
-        IconButton(
-            onClick = onCloseLyrics,
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(8.dp)
-                .background(Color.Black.copy(alpha = 0.35f), CircleShape)
-        ) {
-            Icon(
-                imageVector = Icons.Default.KeyboardArrowDown,
-                contentDescription = "Tutup lirik",
-                tint = Color.White,
-                modifier = Modifier.size(28.dp)
-            )
-        }
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 20.dp)
-                .size(56.dp)
-                .clip(CircleShape)
-                .background(EmeraldGreen)
-                .clickable(role = Role.Button, onClickLabel = if (playWhenReady) "Jeda" else "Putar") { onPlayPauseClick() },
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = if (playWhenReady) Icons.Default.Pause else Icons.Default.PlayArrow,
-                contentDescription = if (playWhenReady) "Jeda" else "Putar",
-                tint = SoftWhite,
-                modifier = Modifier.size(30.dp)
-            )
         }
     }
 }
@@ -1775,17 +1464,17 @@ fun SynchronizedLyricsLayout(
     onSeekTo: (Long) -> Unit
 ) {
     val contextLocal = LocalContext.current
-    var parsedLyrics by remember(song.path) { mutableStateOf<LyricState>(LyricState.Loading) }
-    LaunchedEffect(song.path, song.title, song.artist, song.lyricsSynced, song.lyricsEmbedded) {
+    var parsedLyrics by remember(song.id) { mutableStateOf<LyricState>(LyricState.Loading) }
+    LaunchedEffect(song.id, song.lyricsSynced, song.lyricsEmbedded) {
         val database = com.example.database.MusicDatabase.getDatabase(contextLocal)
         val repo = com.example.data.repository.LyricsRepository(contextLocal, database.lyricsDao())
         parsedLyrics = LyricState.Loading
-        val data = if (com.example.online.YouTubeMusicClient.isOnline(song)) repo.getLyricsChosen(song) else repo.getLyrics(song)
+        val data = repo.getLyrics(song)
         if (data != null) {
             parsedLyrics = if (data.synced) {
                 LyricState.Synced(data.lyrics)
             } else {
-                LyricState.Static(data.lyrics.joinToString("\n") { it.text })
+                LyricState.Static(data.lyrics.firstOrNull()?.text ?: "")
             }
         } else {
             parsedLyrics = LyricState.None
@@ -1793,37 +1482,34 @@ fun SynchronizedLyricsLayout(
     }
     
     var songArtBytes2 by remember(song.path, song.customCoverUri, song.dateModified) { mutableStateOf<ByteArray?>(null) }
-    LaunchedEffect(song.path, song.customCoverUri, song.dateModified) {
+    LaunchedEffect(song.path, song.dateModified) {
         songArtBytes2 = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            loadArtworkBytes(contextLocal, song)
+            com.example.utils.MusicScanner.getArtworkBytes(song.path)
         }
     }
-    var artBitmap2 by remember(song.path, song.customCoverUri) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var artBitmap2 by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(songArtBytes2) {
         if (songArtBytes2 != null) {
             artBitmap2 = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                decodeArtworkBitmap(songArtBytes2!!)
+                try { android.graphics.BitmapFactory.decodeByteArray(songArtBytes2!!, 0, songArtBytes2!!.size) } catch (e: Exception) { null }
             }
         } else {
             artBitmap2 = null
         }
     }
-    var artDominantColor by remember(song.path, song.customCoverUri) { mutableStateOf<androidx.compose.ui.graphics.Color?>(null) }
+    var artDominantColor by remember { mutableStateOf<androidx.compose.ui.graphics.Color?>(null) }
     LaunchedEffect(artBitmap2) {
         if (artBitmap2 != null) {
-            // Assign after withContext returns: assigning inside it
-            // let a cancelled computation for the previous song
-            // overwrite this song's color.
-            artDominantColor = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 try {
                     val palette = androidx.palette.graphics.Palette.from(artBitmap2!!).generate()
                     val vibrant = palette.vibrantSwatch
                     val lightVibrant = palette.lightVibrantSwatch
                     val dominant = palette.dominantSwatch
                     val colorInt = lightVibrant?.rgb ?: vibrant?.rgb ?: dominant?.rgb ?: android.graphics.Color.WHITE
-                    androidx.compose.ui.graphics.Color(colorInt)
+                    artDominantColor = androidx.compose.ui.graphics.Color(colorInt)
                 } catch (e: Exception) {
-                    androidx.compose.ui.graphics.Color.White
+                    artDominantColor = androidx.compose.ui.graphics.Color.White
                 }
             }
         } else {
@@ -1832,7 +1518,6 @@ fun SynchronizedLyricsLayout(
     }
 
     
-    val playbackSpeed by viewModel.playerController.playbackSpeed.collectAsState()
     val lyricsAlignment by viewModel.lyricsAlignment.collectAsState()
     val lyricsActivePosition by viewModel.lyricsActivePosition.collectAsState()
     val lyricsActiveFontSize by viewModel.lyricsActiveFontSize.collectAsState()
@@ -1849,23 +1534,29 @@ fun SynchronizedLyricsLayout(
     val lyricsFontFamily by viewModel.lyricsFontFamily.collectAsState()
     val lyricsCustomFontUri by viewModel.lyricsCustomFontUri.collectAsState()
     
-    // Custom font loads off the main thread (slow document
-    // providers froze composition; the descriptor also leaked when
-    // building the typeface threw). Presets apply immediately.
-    var customFontFamily by remember(lyricsFontFamily, lyricsCustomFontUri) {
-        mutableStateOf(
-            if (lyricsFontFamily == "CUSTOM") {
-                androidx.compose.ui.text.font.FontFamily.Default
-            } else {
-                presetFontFamily(lyricsFontFamily)
-            }
-        )
-    }
-    LaunchedEffect(lyricsFontFamily, lyricsCustomFontUri) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val customFontFamily = remember(lyricsFontFamily, lyricsCustomFontUri) {
         if (lyricsFontFamily == "CUSTOM" && lyricsCustomFontUri.isNotEmpty()) {
-            customFontFamily = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                loadCustomFontFamily(contextLocal, lyricsCustomFontUri)
+            try {
+                val uri = android.net.Uri.parse(lyricsCustomFontUri)
+                val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                if (pfd != null) {
+                    val typeface = android.graphics.Typeface.Builder(pfd.fileDescriptor).build()
+                    pfd.close()
+                    androidx.compose.ui.text.font.FontFamily(typeface)
+                } else null
+            } catch (e: Exception) {
+                e.printStackTrace()
+                null
             } ?: androidx.compose.ui.text.font.FontFamily.Default
+        } else {
+            when (lyricsFontFamily) {
+                "SERIF" -> androidx.compose.ui.text.font.FontFamily.Serif
+                "MONOSPACE" -> androidx.compose.ui.text.font.FontFamily.Monospace
+                "SANS_SERIF" -> androidx.compose.ui.text.font.FontFamily.SansSerif
+                "CURSIVE" -> androidx.compose.ui.text.font.FontFamily.Cursive
+                else -> androidx.compose.ui.text.font.FontFamily.Default
+            }
         }
     }
 
@@ -1881,15 +1572,14 @@ fun SynchronizedLyricsLayout(
         else -> Alignment.CenterHorizontally
     }
 
-    val readableDominant = artDominantColor?.readableOnDarkBackground()
     val activeColor = if (lyricsUseDominantColor) {
-        readableDominant ?: androidx.compose.ui.graphics.Color.White
+        artDominantColor ?: androidx.compose.ui.graphics.Color.White
     } else {
         try { androidx.compose.ui.graphics.Color(android.graphics.Color.parseColor(lyricsActiveFontColor)) } catch(e: Exception) { androidx.compose.ui.graphics.Color.White }
     }
     
     val otherColor = if (lyricsUseDominantColor) {
-        (readableDominant ?: androidx.compose.ui.graphics.Color.White).copy(alpha = 0.5f)
+        (artDominantColor ?: androidx.compose.ui.graphics.Color.White).copy(alpha = 0.5f)
     } else {
         try { androidx.compose.ui.graphics.Color(android.graphics.Color.parseColor(lyricsOtherFontColor)) } catch(e: Exception) { androidx.compose.ui.graphics.Color.White.copy(alpha = 0.5f) }
     }
@@ -2048,7 +1738,6 @@ fun SynchronizedLyricsLayout(
                             otherColor = otherColor,
                             lyricsAlignment = lyricsAlignment,
                             textAlign = align,
-                            playbackSpeed = playbackSpeed,
                             onSeekTo = { targetPos ->
                                 userScrolledManually = false
                                 onSeekTo(targetPos)
@@ -2074,9 +1763,7 @@ fun PlaybackSpeedPresetsDialog(
             colors = CardDefaults.cardColors(containerColor = SurfaceSlate),
             shape = RoundedCornerShape(16.dp)
         ) {
-            // Scrollable: in landscape the preset list is taller than
-            // the dialog and the last speeds were clipped unreachable.
-            Column(modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
+            Column(modifier = Modifier.padding(16.dp)) {
                 Text("Kecepatan Putar Lagu", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.White)
                 Spacer(modifier = Modifier.height(12.dp))
 
@@ -2084,8 +1771,7 @@ fun PlaybackSpeedPresetsDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .semantics { selected = currentSpeed == speed }
-                            .clickable(role = Role.Button, onClickLabel = "Kecepatan ${speed}x") { onSpeedSelect(speed) }
+                            .clickable { onSpeedSelect(speed) }
                             .padding(vertical = 12.dp, horizontal = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
@@ -2106,20 +1792,14 @@ fun PlaybackSpeedPresetsDialog(
 @Composable
 fun SleepTimerPresetsDialog(
     currentMinutes: Int?,
-    waitingForSongEnd: Boolean = false,
-    currentWaitUntilFinished: Boolean = false,
     onTimerSelect: (Int, Boolean) -> Unit,
     onCancelTimer: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    // Saveable: rotating with the dialog open reset the wheels to
-    // the ticking remainder and dropped the user's adjustment.
-    var hours by rememberSaveable { mutableStateOf(currentMinutes?.let { it / 3600 } ?: 0) }
-    var minutes by rememberSaveable { mutableStateOf(currentMinutes?.let { (it % 3600) / 60 } ?: 0) }
-    var seconds by rememberSaveable { mutableStateOf(currentMinutes?.let { it % 60 } ?: 0) }
-    // Reflect the armed timer's choice; always starting unchecked
-    // silently dropped "wait until finished" when re-setting it.
-    var waitUntilFinished by rememberSaveable { mutableStateOf(currentWaitUntilFinished) }
+    var hours by remember { mutableStateOf(currentMinutes?.let { it / 3600 } ?: 0) }
+    var minutes by remember { mutableStateOf(currentMinutes?.let { (it % 3600) / 60 } ?: 0) }
+    var seconds by remember { mutableStateOf(currentMinutes?.let { it % 60 } ?: 0) }
+    var waitUntilFinished by remember { mutableStateOf(false) }
 
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -2128,9 +1808,7 @@ fun SleepTimerPresetsDialog(
             shape = RoundedCornerShape(24.dp)
         ) {
             Column(
-                // Scrollable: in landscape the wheel + buttons are
-                // taller than the dialog and Set/Batal were clipped.
-                modifier = Modifier.padding(24.dp).verticalScroll(rememberScrollState()),
+                modifier = Modifier.padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
@@ -2145,15 +1823,13 @@ fun SleepTimerPresetsDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .offset(x = (-12).dp)
-                        .toggleable(value = waitUntilFinished, role = Role.Checkbox) { waitUntilFinished = it }
+                        .clickable { waitUntilFinished = !waitUntilFinished }
                         .padding(vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Checkbox(
                         checked = waitUntilFinished,
-                        // Row is the toggleable stop; a second
-                        // focusable checkbox duplicated it.
-                        onCheckedChange = null,
+                        onCheckedChange = { waitUntilFinished = it },
                         colors = CheckboxDefaults.colors(
                             checkedColor = EmeraldGreen,
                             checkmarkColor = Color.Black,
@@ -2204,10 +1880,7 @@ fun SleepTimerPresetsDialog(
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Also when the countdown already expired and the
-                    // timer is only waiting for the song to end:
-                    // otherwise it could not be cancelled at all.
-                    if (currentMinutes != null || waitingForSongEnd) {
+                    if (currentMinutes != null) {
                         TextButton(onClick = {
                             onCancelTimer()
                         }) {
@@ -2230,11 +1903,6 @@ fun SleepTimerPresetsDialog(
                             val totalSeconds = hours * 3600 + minutes * 60 + seconds
                             if (totalSeconds > 0) {
                                 onTimerSelect(totalSeconds, waitUntilFinished)
-                            } else if (currentMinutes != null || waitingForSongEnd) {
-                                // 00:00:00 with a timer armed means cancel
-                                // it; silently dismissing left it running
-                                // while the user thought it was off.
-                                onCancelTimer()
                             } else {
                                 onDismiss()
                             }
@@ -2256,88 +1924,55 @@ fun SongMetadataEditScreen(
     viewModel: MusicViewModel,
     onDismiss: () -> Unit
 ) {
-    // Lock the editor to the song it was opened for: playback keeps
-    // running underneath, and saving after auto-next used to write
-    // this song's fields into the NEXT song's file (fields came from
-    // the first song, songId from whichever song was current).
-    // rememberSaveable so rotating the phone does not drop the edits
-    // while the dialog itself (also saveable) stays open.
-    // The identity itself must be saveable too: remember{} reset on
-    // rotation, so after auto-next + rotate the saveable fields of
-    // song A were restored over editingSong=B and SIMPAN wrote A's
-    // fields into B's file.
-    val editingId by rememberSaveable { mutableLongStateOf(song.id) }
-    val editingPath by rememberSaveable { mutableStateOf(song.path) }
-    val editingPlayCount by rememberSaveable { mutableIntStateOf(song.playCount) }
-    val editingDateModified by rememberSaveable { mutableLongStateOf(song.dateModified) }
-    val initialCustomCoverUri by rememberSaveable { mutableStateOf(song.customCoverUri) }
-    val editingSong = remember(editingId, editingPath) {
-        song.copy(id = editingId, path = editingPath, playCount = editingPlayCount, dateModified = editingDateModified)
-    }
-    var title by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(editingSong.title) }
-    var artist by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(editingSong.artist) }
-    var album by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(editingSong.album) }
-    var lyrics by rememberSaveable(editingSong.id, editingSong.path, stateSaver = androidx.compose.ui.text.input.TextFieldValue.Saver) {
-        mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(editingSong.lyricsSynced ?: editingSong.lyricsEmbedded ?: ""))
-    }
+    var title by remember { mutableStateOf(song.title) }
+    var artist by remember { mutableStateOf(song.artist) }
+    var album by remember { mutableStateOf(song.album) }
+    var lyrics by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(song.lyricsSynced ?: song.lyricsEmbedded ?: "")) }
     val playbackPosition by viewModel.playerController.playbackPosition.collectAsState()
-    var composer by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(editingSong.composer) }
-    var genre by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(editingSong.genre) }
-    var writer by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(editingSong.writer) }
-    var trackNumber by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(if (editingSong.trackNumber > 0) editingSong.trackNumber.toString() else "") }
-    var discNumber by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(editingSong.discNumber) }
-    var year by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(if (editingSong.year > 0) editingSong.year.toString() else "") }
-    var comment by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(editingSong.comment) }
-    var customCoverUriString by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(initialCustomCoverUri) }
-    // Deleting the cover must reach the file tag: only nulling the
-    // URI left the embedded artwork (written when the custom cover
-    // was saved) in place, so the "deleted" cover came right back.
-    var coverRemoved by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(false) }
-    val customCoverUri: Uri? = customCoverUriString?.let { Uri.parse(it) }
-    var showLyricsEditor by rememberSaveable(editingSong.id, editingSong.path) { mutableStateOf(false) }
+    var composer by remember { mutableStateOf(song.composer) }
+    var genre by remember { mutableStateOf(song.genre) }
+    var writer by remember { mutableStateOf(song.writer) }
+    var trackNumber by remember { mutableStateOf(if (song.trackNumber > 0) song.trackNumber.toString() else "") }
+    var discNumber by remember { mutableStateOf(song.discNumber) }
+    var year by remember { mutableStateOf(if (song.year > 0) song.year.toString() else "") }
+    var comment by remember { mutableStateOf(song.comment) }
+    var customCoverUri by remember { mutableStateOf<Uri?>(song.customCoverUri?.let { Uri.parse(it) }) }
+    var showLyricsEditor by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         uri?.let {
-            val sizeBytes = try {
-                context.contentResolver.query(
-                    it,
-                    arrayOf(android.provider.OpenableColumns.SIZE),
-                    null, null, null
-                )?.use { cursor ->
-                    if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
-                } ?: -1L
-            } catch (e: Exception) {
-                -1L
-            }
-            if (sizeBytes > MAX_ARTWORK_BYTES) {
-                android.widget.Toast.makeText(
-                    context,
-                    "Gambar terlalu besar (maks. 16 MB).",
-                    android.widget.Toast.LENGTH_SHORT
-                ).show()
-                return@let
-            }
             try {
                 context.contentResolver.takePersistableUriPermission(it, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
             } catch (e: Exception) { e.printStackTrace() }
-            customCoverUriString = it.toString()
-            coverRemoved = false
+            customCoverUri = it
         }
     }
 
     val contextLocal = LocalContext.current
-    var songArtBytes by remember(editingSong.path, customCoverUri, editingSong.dateModified, coverRemoved) { mutableStateOf<ByteArray?>(null) }
-    LaunchedEffect(editingSong.path, customCoverUri, editingSong.dateModified, coverRemoved) {
-        songArtBytes = if (coverRemoved) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            loadArtworkBytes(contextLocal, editingSong.copy(customCoverUri = customCoverUri?.toString()))
+    var songArtBytes by remember(song.path, customCoverUri, song.dateModified) { mutableStateOf<ByteArray?>(null) }
+    LaunchedEffect(song.path, customCoverUri, song.dateModified) {
+        songArtBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            if (customCoverUri != null) {
+                try {
+                    contextLocal.contentResolver.openInputStream(customCoverUri!!)?.use { it.readBytes() }
+                } catch(e: Exception) {
+                    com.example.utils.MusicScanner.getArtworkBytes(song.path)
+                }
+            } else {
+                com.example.utils.MusicScanner.getArtworkBytes(song.path)
+            }
         }
     }
-    var artBitmap by remember(editingSong.path, customCoverUri) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var artBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(songArtBytes) {
         if (songArtBytes != null) {
             artBitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                decodeArtworkBitmap(songArtBytes!!)
+                try {
+                    android.graphics.BitmapFactory.decodeByteArray(songArtBytes!!, 0, songArtBytes!!.size)
+                } catch (e: Exception) {
+                    null
+                }
             }
         } else {
             artBitmap = null
@@ -2346,34 +1981,6 @@ fun SongMetadataEditScreen(
 
     val scrollState = rememberScrollState()
 
-    // One save path for the direct button and the storage-permission
-    // return. A blank title used to save as-is, leaving the song
-    // nameless in every list and in the file tag.
-    val saveMetadata: () -> Boolean = {
-        if (title.isBlank()) {
-            android.widget.Toast.makeText(contextLocal, "Judul tidak boleh kosong.", android.widget.Toast.LENGTH_SHORT).show()
-            false
-        } else {
-            viewModel.updateSongMetadata(
-                songId = editingSong.id,
-                newTitle = title.trim(),
-                newArtist = artist.trim(),
-                newAlbum = album.trim(),
-                newLyrics = lyrics.text,
-                newComposer = composer.trim(),
-                newGenre = genre.trim(),
-                newWriter = writer.trim(),
-                newTrackNumber = trackNumber.toIntOrNull() ?: 0,
-                newDiscNumber = discNumber.trim(),
-                newYear = year.toIntOrNull() ?: 0,
-                newComment = comment.trim(),
-                newCustomCoverUri = customCoverUri?.toString(),
-                removeCover = coverRemoved
-            )
-            true
-        }
-    }
-
     androidx.activity.compose.BackHandler(onBack = onDismiss)
 
     Box(
@@ -2381,20 +1988,6 @@ fun SongMetadataEditScreen(
             .fillMaxSize()
             .background(DarkBackground)
             .zIndex(100f)
-            // Same overlay blocking as lyrics: gaps between fields
-            // otherwise let taps fall through to the player footer /
-            // artwork below, opening dialogs or lyrics behind the
-            // editor. Main-pass consumption runs after the editor's
-            // own fields and buttons.
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        awaitPointerEvent(
-                            androidx.compose.ui.input.pointer.PointerEventPass.Main
-                        ).changes.forEach { it.consume() }
-                    }
-                }
-            }
             .systemBarsPadding()
     ) {
         Column(
@@ -2423,7 +2016,22 @@ fun SongMetadataEditScreen(
                 ) {
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
                         if (android.os.Environment.isExternalStorageManager()) {
-                            if (saveMetadata()) onDismiss()
+                            viewModel.updateSongMetadata(
+                                songId = song.id,
+                                newTitle = title,
+                                newArtist = artist,
+                                newAlbum = album,
+                                newLyrics = lyrics.text,
+                                newComposer = composer,
+                                newGenre = genre,
+                                newWriter = writer,
+                                newTrackNumber = trackNumber.toIntOrNull() ?: 0,
+                                newDiscNumber = discNumber,
+                                newYear = year.toIntOrNull() ?: 0,
+                                newComment = comment,
+                                newCustomCoverUri = customCoverUri?.toString()
+                            )
+                            onDismiss()
                         } else {
                             android.widget.Toast.makeText(contextLocal, "Izin diperlukan untuk mengedit file fisik.", android.widget.Toast.LENGTH_SHORT).show()
                         }
@@ -2432,9 +2040,7 @@ fun SongMetadataEditScreen(
 
                 TextButton(
                     onClick = {
-                        if (title.isBlank()) {
-                            android.widget.Toast.makeText(contextLocal, "Judul tidak boleh kosong.", android.widget.Toast.LENGTH_SHORT).show()
-                        } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && !android.os.Environment.isExternalStorageManager()) {
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && !android.os.Environment.isExternalStorageManager()) {
                             try {
                                 val intent = android.content.Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
                                 intent.data = android.net.Uri.parse("package:${contextLocal.packageName}")
@@ -2444,7 +2050,22 @@ fun SongMetadataEditScreen(
                                 manageStorageLauncher.launch(intent)
                             }
                         } else {
-                            if (saveMetadata()) onDismiss()
+                            viewModel.updateSongMetadata(
+                                songId = song.id,
+                                newTitle = title,
+                                newArtist = artist,
+                                newAlbum = album,
+                                newLyrics = lyrics.text,
+                                newComposer = composer,
+                                newGenre = genre,
+                                newWriter = writer,
+                                newTrackNumber = trackNumber.toIntOrNull() ?: 0,
+                                newDiscNumber = discNumber,
+                                newYear = year.toIntOrNull() ?: 0,
+                                newComment = comment,
+                                newCustomCoverUri = customCoverUri?.toString()
+                            )
+                            onDismiss()
                         }
                     }
                 ) {
@@ -2495,18 +2116,9 @@ fun SongMetadataEditScreen(
                                     .padding(12.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                if (!coverRemoved && (customCoverUri != null || artBitmap != null)) {
+                                if (customCoverUri != null) {
                                     IconButton(
-                                        onClick = {
-                                            if (customCoverUriString != null && customCoverUriString != initialCustomCoverUri) {
-                                                // Unsaved pick: deleting it
-                                                // reverts to the saved cover.
-                                                customCoverUriString = initialCustomCoverUri
-                                            } else {
-                                                customCoverUriString = null
-                                                coverRemoved = true
-                                            }
-                                        },
+                                        onClick = { customCoverUri = null },
                                         modifier = Modifier
                                             .size(40.dp)
                                             .background(Color.Black.copy(alpha = 0.6f), CircleShape)
@@ -2515,7 +2127,7 @@ fun SongMetadataEditScreen(
                                     }
                                 }
                                 IconButton(
-                                    onClick = { launcher.launch(arrayOf("image/*")) },
+                                    onClick = { launcher.launch("image/*") },
                                     modifier = Modifier
                                         .size(40.dp)
                                         .background(Color.Black.copy(alpha = 0.6f), CircleShape)
@@ -2595,10 +2207,7 @@ fun SongMetadataEditScreen(
                     Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = trackNumber,
-                            // Digits only: free text silently saved as
-                            // 0 via toIntOrNull, wiping the track tag.
-                            onValueChange = { trackNumber = it.filter { c -> c.isDigit() }.take(4) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            onValueChange = { trackNumber = it },
                             label = { Text("Nomor Trek") },
                             textStyle = androidx.compose.ui.text.TextStyle(color = Color.White, fontSize = 14.sp),
                             colors = OutlinedTextFieldDefaults.colors(
@@ -2621,8 +2230,7 @@ fun SongMetadataEditScreen(
                     }
                     OutlinedTextField(
                         value = year,
-                        onValueChange = { year = it.filter { c -> c.isDigit() }.take(4) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        onValueChange = { year = it },
                         label = { Text("Tahun Rilis") },
                         textStyle = androidx.compose.ui.text.TextStyle(color = Color.White, fontSize = 14.sp),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -2659,7 +2267,7 @@ fun SongMetadataEditScreen(
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable(role = Role.Button, onClickLabel = "Ubah lirik tertanam") { showLyricsEditor = true },
+                                .clickable { showLyricsEditor = true },
                             shape = RoundedCornerShape(12.dp),
                             colors = CardDefaults.cardColors(containerColor = CardSlate)
                         ) {
@@ -2709,15 +2317,14 @@ fun SongMetadataEditScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
                     Text("Metadata Sistem (Readonly)", fontSize = 12.sp, color = EmeraldGreen, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 4.dp))
-                    MetaRow("Lokasi File", editingSong.path)
-                    MetaRow("Jumlah Diputar", "${editingSong.playCount} kali")
+                    MetaRow("Lokasi File", song.path)
+                    MetaRow("Jumlah Diputar", "${song.playCount} kali")
                 }
         }
 
         if (showLyricsEditor) {
             FloraLyricsEditorDialog(
                 initialLyrics = lyrics.text,
-                editingSongId = editingSong.id,
                 viewModel = viewModel,
                 onSave = { updatedLyrics ->
                     lyrics = androidx.compose.ui.text.input.TextFieldValue(updatedLyrics)
@@ -2745,33 +2352,15 @@ fun sizeDetail(dp: Int) = Modifier.size(dp.dp)
 @Composable
 fun QueueDialog(
     queue: List<Song>,
-    currentIndex: Int,
-    onSongClick: (Int) -> Unit,
+    currentSong: Song?,
+    onSongClick: (Song) -> Unit,
     onDismiss: () -> Unit
 ) {
-    // Index, not first id match: with a duplicated song in the queue
-    // the wrong copy was marked as playing.
-    val currentIdx = currentIndex
+    val currentIdx = queue.indexOfFirst { it.id == currentSong?.id }
     
     val listState = rememberLazyListState(
-        initialFirstVisibleItemIndex = if (currentIdx in queue.indices) currentIdx else 0
+        initialFirstVisibleItemIndex = if (currentIdx >= 0) currentIdx else 0
     )
-
-    // Playback keeps running under the dialog: when auto-next moves
-    // past the visible window, follow it instead of leaving the
-    // highlight off-screen — but only if the previous song was in
-    // view, so browsing elsewhere in the queue is not yanked back.
-    var lastCurrentIdx by remember { mutableStateOf(currentIdx) }
-    LaunchedEffect(currentIdx) {
-        val visible = listState.layoutInfo.visibleItemsInfo
-        if (currentIdx in queue.indices &&
-            visible.none { it.index == currentIdx } &&
-            (visible.isEmpty() || visible.any { it.index == lastCurrentIdx })
-        ) {
-            listState.animateScrollToItem(currentIdx)
-        }
-        lastCurrentIdx = currentIdx
-    }
 
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -2818,11 +2407,7 @@ fun QueueDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .semantics { selected = isPlaying }
-                                .clickable(
-                                    role = Role.Button,
-                                    onClickLabel = if (isPlaying) "Sedang diputar" else "Putar ${song.title}"
-                                ) { onSongClick(index) }
+                                .clickable { onSongClick(song) }
                                 .padding(vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -2921,8 +2506,8 @@ fun FloraWordLevelLyrics(
     isActiveLine: Boolean,
     playbackPosition: Long,
     isPlaying: Boolean,
-    playbackSpeed: Float = 1f,
-
+    
+    
     lyricStyle: TextStyle,
     lineColor: Color,
     expressiveAccent: Color,
@@ -2948,29 +2533,20 @@ fun FloraWordLevelLyrics(
     
     
     var smoothPosition by remember { mutableLongStateOf(playbackPosition) }
-    // The effect below does not restart when the position changes, so
-    // reading the parameter directly froze lastPos at the value from
-    // when the line became active: seeking within the line (or any
-    // playback speed other than 1x) left the karaoke highlight
-    // drifting away from the audio until the next line.
-    val currentPosition by rememberUpdatedState(playbackPosition)
-
-    LaunchedEffect(isActiveLine, isPlaying, playbackSpeed) {
+    
+    LaunchedEffect(isActiveLine, isPlaying) {
         if (isActiveLine && isPlaying) {
             var lastUpdateTime = System.currentTimeMillis()
-            var lastPos = currentPosition
+            var lastPos = playbackPosition
             while (isActive) {
                 withFrameMillis {
                     val now = System.currentTimeMillis()
-                    if (currentPosition != lastPos) {
-                        lastPos = currentPosition
+                    if (playbackPosition != lastPos) {
+                        lastPos = playbackPosition
                         lastUpdateTime = now
                     }
                     val elapsed = now - lastUpdateTime
-                    // Position updates arrive every 200ms; extrapolate
-                    // at the actual playback speed or the highlight
-                    // sawtooths (lagging at 2x, overshooting at 0.5x).
-                    smoothPosition = lastPos + (elapsed * playbackSpeed).toLong()
+                    smoothPosition = lastPos + elapsed
                 }
             }
         }

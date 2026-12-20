@@ -26,7 +26,7 @@ class BetterLyricsProvider : LyricsProvider {
             val response = api.searchLyrics(
                 title = song.title,
                 artist = song.artist,
-                album = song.album.takeIf { it.isNotBlank() },
+                album = song.album,
                 durationSec = durationSec
             )
             
@@ -53,21 +53,12 @@ class BetterLyricsProvider : LyricsProvider {
                     version = "1.0",
                     provider = providerName,
                     downloadedAt = System.currentTimeMillis(),
-                    // An untimed TTML round-trips through toLRC as
-                    // all-[00:00.00] lines, which parse as "Synced";
-                    // judge by the timestamps, not the parser state, or
-                    // plain text shows as a broken all-at-0:00 view.
-                    synced = lines.any { line ->
-                        line.timestampMs > 0 ||
-                            line.words.any { it.endTimeMs > it.startTimeMs }
-                    },
+                    synced = parsedState is LyricState.Synced,
                     sourceType = providerName,
                     language = null,
                     lyrics = lines
                 )
             }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
         } catch (e: Exception) {
             e.printStackTrace()
         }

@@ -154,18 +154,10 @@ object TTMLParser {
             begin = p.getAttributeNS(TTML_PARAMETER_NS, "begin")
         }
         if (begin.isEmpty()) {
-            begin = findFirstSpanBegin(p) ?: ""
+            begin = findFirstSpanBegin(p) ?: return
         }
 
-        // An untimed <p> (plain TTML, or an untimed interlude line) was
-        // dropped entirely, so plain-TTML results yielded no lyrics at
-        // all. Keep it at the previous line's time (0 at the start):
-        // all-untimed documents stay plain, mixed ones keep their place.
-        val startTime = if (begin.isEmpty()) {
-            lines.lastOrNull()?.startTime ?: 0.0
-        } else {
-            parseTime(begin) + offset
-        }
+        val startTime = parseTime(begin) + offset
         val spanInfos = mutableListOf<SpanInfo>()
         val backgroundLines = mutableListOf<ParsedLine>()
         
@@ -174,29 +166,18 @@ object TTMLParser {
         
         var child = p.firstChild
         while (child != null) {
-            if (child.nodeType == Node.TEXT_NODE) {
-                // Mixed content: text sitting directly in <p> between
-                // spans ("<span>Hello</span>, <span>world</span>", or a
-                // leading untimed word) was dropped entirely, gluing the
-                // neighbouring words together and losing the text.
-                addDirectText(spanInfos, child.textContent ?: "", startTime)
-            } else if (child is Element) {
+            if (child is Element) {
                 val name = child.localName ?: child.nodeName.substringAfterLast(':')
-                when (name) {
-                    "span" -> {
-                        val role = getAttr(child, "role")
-                        when (role) {
-                            "x-bg" -> {
-                                if (isPBackground) parseWordSpan(child, offset, spanInfos, child, startTime)
-                                else parseBackgroundSpan(child, startTime, offset)?.let { backgroundLines.add(it) }
-                            }
-                            "x-translation", "x-roman" -> {}
-                            else -> parseWordSpan(child, offset, spanInfos, child, startTime)
+                if (name == "span") {
+                    val role = getAttr(child, "role")
+                    when (role) {
+                        "x-bg" -> {
+                            if (isPBackground) parseWordSpan(child, offset, spanInfos, child)
+                            else parseBackgroundSpan(child, startTime, offset)?.let { backgroundLines.add(it) }
                         }
+                        "x-translation", "x-roman" -> {}
+                        else -> parseWordSpan(child, offset, spanInfos, child)
                     }
-                    // A line break inside <p> is a word separator; ignoring
-                    // it glued the words on either side together.
-                    "br" -> addDirectText(spanInfos, " ", startTime)
                 }
             }
             child = child.nextSibling
@@ -225,68 +206,16 @@ object TTMLParser {
         }
     }
 
-    /**
-     * Direct text between spans as an untimed span at the previous
-     * span's end (the line start when first), so merging keeps its text
-     * and spacing without inventing word timing for it. Whitespace-only
-     * text (pretty-print indentation) is skipped: the previous span's
-     * trailing-space check already sees it.
-     */
-    private fun addDirectText(spanInfos: MutableList<SpanInfo>, text: String, lineStart: Double) {
-        if (text.isBlank() && text != " ") return
-        val time = spanInfos.lastOrNull()?.endTime ?: lineStart
-        spanInfos.add(SpanInfo(text, time, time, text.last().isWhitespace()))
-    }
-
-    /** Span text without nested translation/romanization/background spans,
-     *  whose text textContent would append to the sung word. */
-    private fun spanText(el: Element): String {
-        val sb = StringBuilder()
-        var child = el.firstChild
-        while (child != null) {
-            when {
-                child.nodeType == Node.TEXT_NODE -> sb.append(child.textContent)
-                child is Element -> {
-                    val name = child.localName ?: child.nodeName.substringAfterLast(':')
-                    val role = getAttr(child, "role")
-                    if (name == "br") sb.append(' ')
-                    else if (role != "x-translation" && role != "x-roman" && role != "x-bg") {
-                        sb.append(spanText(child))
-                    }
-                }
-            }
-            child = child.nextSibling
-        }
-        return sb.toString()
-    }
-
-    private fun parseWordSpan(
-        span: Element,
-        offset: Double,
-        spanInfos: MutableList<SpanInfo>,
-        node: Node,
-        parentStart: Double
-    ) {
+    private fun parseWordSpan(span: Element, offset: Double, spanInfos: MutableList<SpanInfo>, node: Node) {
         val begin = timingAttr(span, "begin")
         val end = timingAttr(span, "end")
-        val dur = timingAttr(span, "dur")
-        val text = spanText(span)
-        // TTML allows dur instead of end; requiring end dropped those
-        // words (and their text) from the line entirely. A span with no
-        // timing at all (plain TTML, untimed word in a timed line) also
-        // lost its text; keep it at the line's start instead.
-        val next = node.nextSibling
-        val space = (text.isNotEmpty() && text.last().isWhitespace()) ||
-                    (next?.nodeType == Node.TEXT_NODE && next.textContent?.firstOrNull()?.isWhitespace() == true) ||
-                    (next is Element &&
-                        (next.localName ?: next.nodeName.substringAfterLast(':')) == "br")
-        val start = if (begin.isNotEmpty()) parseTime(begin) + offset else parentStart
-        val finish = when {
-            end.isNotEmpty() -> parseTime(end) + offset
-            dur.isNotEmpty() -> start + parseTime(dur)
-            else -> start
+        val text = span.textContent ?: ""
+        if (begin.isNotEmpty() && end.isNotEmpty()) {
+            val next = node.nextSibling
+            val space = (text.isNotEmpty() && text.last().isWhitespace()) || 
+                        (next?.nodeType == Node.TEXT_NODE && next.textContent?.firstOrNull()?.isWhitespace() == true)
+            spanInfos.add(SpanInfo(text, parseTime(begin) + offset, parseTime(end) + offset, space))
         }
-        spanInfos.add(SpanInfo(text, start, finish, space))
     }
 
     private fun parseBackgroundSpan(span: Element, parentStart: Double, offset: Double): ParsedLine? {
@@ -297,25 +226,19 @@ object TTMLParser {
         var child = span.firstChild
         var hasSpans = false
         while (child != null) {
-            if (child.nodeType == Node.TEXT_NODE) {
-                addDirectText(spanInfos, child.textContent ?: "", start)
-            } else if (child is Element) {
+            if (child is Element) {
                 val name = child.localName ?: child.nodeName.substringAfterLast(':')
                 if (name == "span") {
                     hasSpans = true
                     val role = getAttr(child, "role")
-                    if (role != "x-translation" && role != "x-roman") parseWordSpan(child, offset, spanInfos, child, start)
-                } else if (name == "br") {
-                    addDirectText(spanInfos, " ", start)
+                    if (role != "x-translation" && role != "x-roman") parseWordSpan(child, offset, spanInfos, child)
                 }
             }
             child = child.nextSibling
         }
-
+        
         if (!hasSpans) {
-            // getDirectText, not textContent: a <br/> inside otherwise
-            // plain background text glued its two halves together.
-            val text = getDirectText(span).trim()
+            val text = span.textContent?.trim() ?: ""
             return ParsedLine(text, start, emptyList(), isBackground = true)
         }
         
@@ -332,9 +255,8 @@ object TTMLParser {
             else if (child is Element) {
                 val name = child.localName ?: child.nodeName.substringAfterLast(':')
                 val role = getAttr(child, "role")
-                if (name == "br") sb.append(' ')
-                else if (name == "span" && role != "x-bg" && role != "x-translation" && role != "x-roman") {
-                    sb.append(spanText(child))
+                if (name == "span" && role != "x-bg" && role != "x-translation" && role != "x-roman") {
+                    sb.append(child.textContent)
                 }
             }
             child = child.nextSibling
@@ -410,35 +332,37 @@ object TTMLParser {
                 (hasBackgroundLine && agentMap.size == 1 && agentMap.containsKey("v1"))
         
         val sb = StringBuilder(lines.size * 128)
+        var lastBg = false
         lines.forEach { line ->
             val time = formatLrcTime(line.startTime)
             val isBg = line.isBackground
-
+            if (!isBg) lastBg = false
+            
             val agentId = agentMap[line.agent?.lowercase()]
-            // Every background line needs its own {bg}: LyricsParser
-            // reads it per line, so tagging only the first of a run
-            // turned the rest into main-vocal lines.
             val tag = when {
-                isBg -> "{bg}"
+                isBg -> if (lastBg) "" else "{bg}"
                 multi && agentId != null -> "{agent:$agentId}"
                 else -> ""
             }
+            if (isBg) lastBg = true
 
             sb.append(time).append(tag).append(line.text).append('\n')
             if (line.words.isNotEmpty()) {
                 sb.append('<')
                 line.words.forEachIndexed { i, w ->
-                    sb.append(w.text).append(':').append(w.startTime.coerceAtLeast(0.0)).append(':').append(w.endTime.coerceAtLeast(0.0))
+                    sb.append(w.text).append(':').append(w.startTime).append(':').append(w.endTime)
                     if (i < line.words.lastIndex) sb.append('|')
                 }
                 sb.append(">\n")
             }
             line.backgroundLines.forEach { bg ->
-                sb.append(formatLrcTime(bg.startTime)).append("{bg}").append(bg.text).append('\n')
+                val bTag = if (lastBg) "" else "{bg}"
+                sb.append(formatLrcTime(bg.startTime)).append(bTag).append(bg.text).append('\n')
+                lastBg = true
                 if (bg.words.isNotEmpty()) {
                     sb.append('<')
                     bg.words.forEachIndexed { i, w ->
-                        sb.append(w.text).append(':').append(w.startTime.coerceAtLeast(0.0)).append(':').append(w.endTime.coerceAtLeast(0.0))
+                        sb.append(w.text).append(':').append(w.startTime).append(':').append(w.endTime)
                         if (i < bg.words.lastIndex) sb.append('|')
                     }
                     sb.append(">\n")
@@ -449,11 +373,7 @@ object TTMLParser {
     }
 
     private fun formatLrcTime(time: Double): String {
-        // A negative lyricOffset pushed early lines before 0 and this
-        // formatted them as e.g. [00:00.0-50], which LyricsParser could
-        // not match, silently dropping those lines on the BetterLyrics
-        // path (ttmlToLines already clamped, toLRC did not).
-        val ms = (time * 1000).toLong().coerceAtLeast(0)
+        val ms = (time * 1000).toLong()
         val m = ms / 60000
         val s = (ms % 60000) / 1000
         val c = (ms % 1000) / 10
@@ -470,22 +390,13 @@ object TTMLParser {
 
     private fun parseTime(time: String): Double {
         val t = time.trim()
-        if (t.contains(':')) {
-            val parts = t.split(':')
-            return when (parts.size) {
-                2 -> (parts[0].toIntOrNull() ?: 0) * 60.0 +
-                    (parts[1].toDoubleOrNull() ?: 0.0)
-                3 -> (parts[0].toIntOrNull() ?: 0) * 3600.0 +
-                    (parts[1].toIntOrNull() ?: 0) * 60.0 +
-                    (parts[2].toDoubleOrNull() ?: 0.0)
-                // hh:mm:ss:frames (frameRate defaults to 30 in TTML):
-                // the frames were read as whole seconds, pushing every
-                // such line up to ~29s late.
-                4 -> (parts[0].toIntOrNull() ?: 0) * 3600.0 +
-                    (parts[1].toIntOrNull() ?: 0) * 60.0 +
-                    (parts[2].toDoubleOrNull() ?: 0.0) +
-                    (parts[3].toDoubleOrNull() ?: 0.0) / 30.0
-                else -> 0.0
+        val c1 = t.indexOf(':')
+        if (c1 != -1) {
+            val c2 = t.lastIndexOf(':')
+            return if (c1 == c2) {
+                (t.substring(0, c1).toIntOrNull() ?: 0) * 60.0 + (t.substring(c1 + 1).toDoubleOrNull() ?: 0.0)
+            } else {
+                (t.substring(0, c1).toIntOrNull() ?: 0) * 3600.0 + (t.substring(c1 + 1, c2).toIntOrNull() ?: 0) * 60.0 + (t.substring(c2 + 1).toDoubleOrNull() ?: 0.0)
             }
         }
         if (t.endsWith("ms")) return (t.substring(0, t.length - 2).toDoubleOrNull() ?: 0.0) / 1000.0

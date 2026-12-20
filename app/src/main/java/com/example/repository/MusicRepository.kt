@@ -4,11 +4,11 @@ import android.content.Context
 import com.example.database.PlaylistDao
 import com.example.database.SongDao
 import com.example.domain.model.Playlist
+import com.example.domain.model.PlaylistSongMap
 import com.example.domain.model.Song
 import com.example.utils.ManualLyricsStore
 import com.example.utils.MusicScanner
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.sync.withLock
 
 class MusicRepository(
     private val songDao: SongDao,
@@ -27,36 +27,7 @@ class MusicRepository(
 
     suspend fun updateSong(song: Song) = songDao.updateSong(song)
 
-    /** Metadata columns only: a full-row update from a snapshot taken
-     *  before a favorite toggle / play-count increment landed would
-     *  silently revert both. */
-    suspend fun updateSongMetadata(song: Song) = songDao.updateSongMetadata(
-        id = song.id,
-        title = song.title,
-        artist = song.artist,
-        album = song.album,
-        genre = song.genre,
-        composer = song.composer,
-        writer = song.writer,
-        trackNumber = song.trackNumber,
-        discNumber = song.discNumber,
-        year = song.year,
-        comment = song.comment,
-        customCoverUri = song.customCoverUri,
-        dateModified = song.dateModified,
-        lyricsEmbedded = song.lyricsEmbedded,
-        lyricsSynced = song.lyricsSynced
-    )
-
-    // Favorite writes from the UI and the notification are launched
-    // independently; without serialization two rapid toggles could
-    // land in the database out of tap order, leaving the stored
-    // state opposite the heart.
-    private val favoriteWriteMutex = kotlinx.coroutines.sync.Mutex()
-
-    suspend fun setSongFavorite(id: Long, isFav: Boolean) {
-        favoriteWriteMutex.withLock { songDao.updateFavoriteStatus(id, isFav) }
-    }
+    suspend fun setSongFavorite(id: Long, isFav: Boolean) = songDao.updateFavoriteStatus(id, isFav)
 
     suspend fun markSongPlayed(id: Long) {
         val now = System.currentTimeMillis()
@@ -94,10 +65,7 @@ class MusicRepository(
 
         // 5. Apply the modifications to local database in batch
         if (idsToDelete.isNotEmpty()) {
-            // No FK cascade: membership rows for vanished songs would
-            // stay orphaned, and a later file reusing a MediaStore id
-            // would mysteriously appear in those playlists.
-            playlistDao.deleteSongsWithMemberships(idsToDelete)
+            songDao.deleteSongsById(idsToDelete)
         }
 
         val syncDuration = System.currentTimeMillis() - syncStartTime
@@ -164,11 +132,16 @@ class MusicRepository(
                         if (manualSavedAt > 0L && !keepManualLyrics) {
                             ManualLyricsStore.clear(context, rawSong.id)
                         }
-                        // Only scan-owned columns are written back
-                        // (updateScannedSong), so a favorite toggle or
-                        // play count landing during the scan survives.
                         songsToUpdate.add(
                             enriched.copy(
+                                isFavorite = cachedSong.isFavorite,
+                                playCount = cachedSong.playCount,
+                                lastPlayedTime = cachedSong.lastPlayedTime,
+                                customCoverUri = cachedSong.customCoverUri,
+                                // The scanner never reads these fields, so keep the user's values.
+                                writer = cachedSong.writer,
+                                discNumber = cachedSong.discNumber,
+                                comment = cachedSong.comment,
                                 lyricsEmbedded = if (keepManualLyrics) cachedSong.lyricsEmbedded else enriched.lyricsEmbedded,
                                 lyricsSynced = if (keepManualLyrics) cachedSong.lyricsSynced else enriched.lyricsSynced
                             )
@@ -185,53 +158,30 @@ class MusicRepository(
         if (songsToInsert.isNotEmpty()) {
             songDao.insertAll(songsToInsert)
         }
-        for (song in songsToUpdate) {
-            songDao.updateScannedSong(
-                id = song.id,
-                title = song.title,
-                artist = song.artist,
-                album = song.album,
-                path = song.path,
-                duration = song.duration,
-                size = song.size,
-                trackNumber = song.trackNumber,
-                year = song.year,
-                genre = song.genre,
-                albumArtist = song.albumArtist,
-                composer = song.composer,
-                dateAdded = song.dateAdded,
-                dateModified = song.dateModified,
-                lyricsEmbedded = song.lyricsEmbedded,
-                lyricsSynced = song.lyricsSynced
-            )
+        if (songsToUpdate.isNotEmpty()) {
+            songDao.updateSongs(songsToUpdate)
         }
         return changedIds
     }
 
     suspend fun clearLibrary() {
-        playlistDao.clearLibraryData()
+        songDao.clearAll()
     }
 
     // Playlist standard operations
     val allPlaylists: Flow<List<Playlist>> = playlistDao.getAllPlaylists()
 
-    /** True if created, false if the name is already taken. */
-    suspend fun createPlaylist(name: String): Boolean =
-        playlistDao.createPlaylistChecked(name)
-
-    suspend fun deletePlaylist(playlistId: Long) {
-        // No FK cascade on playlist_songs: membership rows are
-        // deleted with the playlist, in one transaction so a
-        // concurrent add cannot slip an orphan row in between.
-        playlistDao.deletePlaylistWithSongs(playlistId)
+    suspend fun createPlaylist(name: String): Long {
+        return playlistDao.insertPlaylist(Playlist(name = name))
     }
 
-    /** True if added, false if the song was already in the playlist.
-     *  Throws if either side no longer exists, instead of inserting
-     *  an orphan membership row that joins against nothing. The
-     *  existence check and insert are one transaction. */
-    suspend fun addSongToPlaylist(playlistId: Long, songId: Long): Boolean =
-        playlistDao.addSongToPlaylistChecked(playlistId, songId)
+    suspend fun deletePlaylist(playlistId: Long) {
+        playlistDao.deletePlaylist(playlistId)
+    }
+
+    suspend fun addSongToPlaylist(playlistId: Long, songId: Long) {
+        playlistDao.addSongToPlaylist(PlaylistSongMap(playlistId, songId))
+    }
 
     suspend fun removeSongFromPlaylist(playlistId: Long, songId: Long) {
         playlistDao.removeSongFromPlaylist(playlistId, songId)
@@ -254,6 +204,6 @@ class MusicRepository(
         } catch (e: Exception) {
             e.printStackTrace()
         }
-        playlistDao.deleteSongsWithMemberships(listOf(song.id))
+        songDao.deleteSongsById(listOf(song.id))
     }
 }

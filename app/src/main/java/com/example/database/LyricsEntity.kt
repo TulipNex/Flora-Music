@@ -35,12 +35,7 @@ data class LyricsEntity(
             version = version,
             provider = provider,
             downloadedAt = downloadedAt,
-            // Plain variants (yt-lyrics, lrclib-plain, unison-plain) have all
-            // timestamps at 0; deriving synced from sourceType alone turned
-            // cached plain lyrics into a broken all-at-0:00 synced view.
-            synced = lyricsList.any { line ->
-                line.timestampMs > 0 || line.words.any { it.endTimeMs > it.startTimeMs }
-            },
+            synced = lyricsList.any { it.timestampMs > 0 } || sourceType != "embedded_static",
             sourceType = sourceType,
             language = language,
             lyrics = lyricsList

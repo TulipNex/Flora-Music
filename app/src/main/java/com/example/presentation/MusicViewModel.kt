@@ -29,8 +29,6 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
@@ -90,33 +88,6 @@ class MusicViewModel(
 
     private val _isGridView = MutableStateFlow(true)
     val isGridView: StateFlow<Boolean> = _isGridView.asStateFlow()
-
-    // App mode: false = offline (local library), true = online (YouTube Music).
-    private val _onlineMode = MutableStateFlow(false)
-    val onlineMode: StateFlow<Boolean> = _onlineMode.asStateFlow()
-
-    private val _onlineResults = MutableStateFlow<List<Song>>(emptyList())
-    val onlineResults: StateFlow<List<Song>> = _onlineResults.asStateFlow()
-
-    private val _onlineSearching = MutableStateFlow(false)
-    val onlineSearching: StateFlow<Boolean> = _onlineSearching.asStateFlow()
-
-    private val _onlineError = MutableStateFlow<String?>(null)
-    val onlineError: StateFlow<String?> = _onlineError.asStateFlow()
-
-    // Declared before init: restoreOnlineSession() runs from init, and a
-    // property declared below init is still null at that point, which
-    // crashed startup for anyone with a saved session.
-    private val _onlineLoggedIn = MutableStateFlow(false)
-    val onlineLoggedIn: StateFlow<Boolean> = _onlineLoggedIn.asStateFlow()
-
-    // Kept as a stable reference so onCleared only unregisters its own
-    // handler: clearing unconditionally could wipe the handler a newer
-    // ViewModel instance just registered, after which a 401 would never
-    // expire the stored session again.
-    private val sessionUnauthorizedHandler: (String) -> Unit = { expired ->
-        viewModelScope.launch { expireOnlineSession(expired) }
-    }
 
     private val _lyricsAlignment = MutableStateFlow("CENTER")
     val lyricsAlignment: StateFlow<String> = _lyricsAlignment.asStateFlow()
@@ -189,10 +160,6 @@ class MusicViewModel(
         _blacklistedFolders.value = set
 
         _isGridView.value = prefs.getBoolean("is_grid_view", true)
-        _onlineMode.value = prefs.getBoolean("online_mode", false)
-        restoreOnlineSession()
-        com.example.online.YouTubeMusicClient.onSessionUnauthorized =
-            sessionUnauthorizedHandler
         _lyricsAlignment.value = prefs.getString("lyrics_alignment", "CENTER") ?: "CENTER"
         _lyricsActivePosition.value = prefs.getString("lyrics_active_position", "CENTER") ?: "CENTER"
         _lyricsActiveFontSize.value = prefs.getFloat("lyrics_active_font_size", 24f)
@@ -663,11 +630,7 @@ class MusicViewModel(
             if (playlistId == null) {
                 flowOf(emptyList())
             } else {
-                // Emit empty first: flatMapLatest + StateFlow otherwise
-                // keep showing the previous playlist's songs (tappable,
-                // removable) until the new Room query lands.
                 repository.getSongsInPlaylist(playlistId)
-                    .onStart { emit(emptyList()) }
             }
         },
         _blacklistedFolders
@@ -856,9 +819,6 @@ class MusicViewModel(
     private fun nowSeconds() = System.currentTimeMillis() / 1000
 
     fun clearLibrary() {
-        // Remembered hearts belong to rows about to vanish; a reused
-        // MediaStore id must not inherit one.
-        playerController.forgetAllFavoriteStates()
         viewModelScope.launch {
             repository.clearLibrary()
             ManualLyricsStore.clearAll(getApplication())
@@ -871,71 +831,17 @@ class MusicViewModel(
                 playerController.next()
             }
             repository.deleteSong(song, getApplication())
-            playerController.forgetFavoriteState(song.id)
             ManualLyricsStore.clear(getApplication(), song.id)
         }
     }
 
-    // Favorite toggle. Online songs are not in the local DB, so their
-    // favorites persist as a set of videoIds in preferences instead.
-    // The new state is derived synchronously from the authoritative
-    // source (prefs for online, pending write / current song for local)
-    // and applied to the player reference immediately: deriving it
-    // inside the launched coroutine from the caller's snapshot meant a
-    // fast double-tap (or a stale list row) toggled to the same state
-    // twice instead of toggling back.
+    // Favorite toggle
     fun toggleFavorite(song: Song) {
-        val online = com.example.online.YouTubeMusicClient.isOnline(song)
-        val current = playerController.currentSong.value
-        // Pending state lives in the controller so a notification
-        // toggle in between is not invisible to this derivation.
-        val pending = playerController.pendingFavoriteState(song)
-        val authoritative = when {
-            online -> isOnlineFavorite(song)
-            pending != null -> pending
-            current?.id == song.id -> current.isFavorite
-            else -> song.isFavorite
+        viewModelScope.launch {
+            val newFavState = !song.isFavorite
+            repository.setSongFavorite(song.id, newFavState)
+            playerController.updateCurrentSongReference(song.copy(isFavorite = newFavState))
         }
-        val newFavState = !authoritative
-        playerController.updateFavoriteReference(song.id, newFavState)
-        if (online) {
-            val prefs = getApplication<Application>()
-                .getSharedPreferences("flora_prefs", android.content.Context.MODE_PRIVATE)
-            val favorites = (prefs.getStringSet("online_favorites", emptySet()) ?: emptySet())
-                .toMutableSet()
-            val videoId = com.example.online.YouTubeMusicClient.videoIdOf(song)
-            if (newFavState) favorites.add(videoId) else favorites.remove(videoId)
-            // commit(): apply()'s async write is lost on a force-kill
-            // right after the tap, resurrecting the old heart state.
-            if (!prefs.edit().putStringSet("online_favorites", favorites).commit()) {
-                // Not saved: roll the heart back; the next toggle
-                // derives from prefs and would repeat this state.
-                playerController.updateFavoriteReference(song.id, authoritative)
-            }
-        } else {
-            playerController.notePendingFavorite(song, newFavState)
-            viewModelScope.launch {
-                try {
-                    repository.setSongFavorite(song.id, newFavState)
-                } catch (e: Exception) {
-                    if (e is kotlinx.coroutines.CancellationException) throw e
-                    if (playerController.pendingFavoriteState(song) == newFavState) {
-                        playerController.rollbackPendingFavorite(
-                            song, newFavState, authoritative
-                        )
-                        playerController.updateFavoriteReference(song.id, authoritative)
-                    }
-                }
-            }
-        }
-    }
-
-    fun isOnlineFavorite(song: Song): Boolean {
-        if (!com.example.online.YouTubeMusicClient.isOnline(song)) return song.isFavorite
-        val prefs = getApplication<Application>()
-            .getSharedPreferences("flora_prefs", android.content.Context.MODE_PRIVATE)
-        val favorites = prefs.getStringSet("online_favorites", emptySet()) ?: emptySet()
-        return favorites.contains(com.example.online.YouTubeMusicClient.videoIdOf(song))
     }
 
     // Playback control wrappers
@@ -943,551 +849,28 @@ class MusicViewModel(
         playerController.play(song, queue)
     }
 
-    fun setOnlineMode(enabled: Boolean) {
-        _onlineMode.value = enabled
-        getApplication<Application>()
-            .getSharedPreferences("flora_prefs", android.content.Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("online_mode", enabled)
-            .apply()
-        if (enabled) loadOnlineHome()
-    }
-
-    private var onlineSearchJob: kotlinx.coroutines.Job? = null
-    private var onlineCollectionJob: kotlinx.coroutines.Job? = null
-    private var onlineRadioJob: kotlinx.coroutines.Job? = null
-    private var onlineSearchToken = 0
-    private var onlineCollectionToken = 0
-    private var onlineRadioToken = 0
-
-    fun searchOnline(query: String) {
-        val q = query.trim()
-        if (q.isEmpty()) {
-            // Invalidate any in-flight search too: clearing the field
-            // must not leave the spinner up or let the old results land.
-            onlineSearchJob?.cancel()
-            onlineSearchToken++
-            _onlineSearching.value = false
-            _onlineResults.value = emptyList()
-            _onlineCards.value = emptyList()
-            _onlineError.value = null
-            return
-        }
-        onlineSearchJob?.cancel()
-        // Token guards against a slow earlier search (blocking OkHttp
-        // calls ignore coroutine cancellation) overwriting a newer one.
-        val token = ++onlineSearchToken
-        onlineSearchJob = viewModelScope.launch {
-            _onlineSearching.value = true
-            _onlineError.value = null
-            // Clear the previous query's results up front (the spinner
-            // covers the screen meanwhile): a failed search otherwise
-            // left the old results standing under the new query, with
-            // the error hidden because the lists were non-empty.
-            _onlineResults.value = emptyList()
-            _onlineCards.value = emptyList()
-            try {
-                val result = com.example.online.YouTubeMusicBrowse.searchAll(q)
-                if (token != onlineSearchToken) return@launch
-                _onlineResults.value = result.songs
-                _onlineCards.value = result.cards
-                _onlineError.value = result.partialError
-                    ?: if (result.songs.isEmpty() && result.cards.isEmpty()) {
-                        "Tidak ada hasil untuk \"$q\""
-                    } else null
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                if (token == onlineSearchToken) {
-                    _onlineError.value = e.message ?: "Pencarian gagal. Periksa koneksi internet."
-                }
-            } finally {
-                if (token == onlineSearchToken) _onlineSearching.value = false
-            }
-        }
-    }
-
-    fun playOnlineSong(song: Song, queue: List<Song>, index: Int = -1) {
-        // An explicit queue choice supersedes a radio queue still in
-        // flight, even if it happens to start with the same song.
-        // Cancel the job too, not just the token: the token alone
-        // left the radio socket running until its read timeout.
-        onlineRadioToken++
-        onlineRadioJob?.cancel()
-        val marked = queue.map { it.copy(isFavorite = isOnlineFavorite(it)) }
-        val current = marked.getOrNull(index)?.takeIf { it.id == song.id }
-            ?: marked.firstOrNull { it.id == song.id } ?: song
-        playerController.playOnline(current, marked, index)
-    }
-
-    // --- Online stage 2: home shelves, collections, radio ---
-
-    private val _onlineShelves = MutableStateFlow<List<com.example.online.OnlineShelf>>(emptyList())
-    val onlineShelves: StateFlow<List<com.example.online.OnlineShelf>> = _onlineShelves.asStateFlow()
-
-    private val _onlineCards = MutableStateFlow<List<com.example.online.OnlineCard>>(emptyList())
-    val onlineCards: StateFlow<List<com.example.online.OnlineCard>> = _onlineCards.asStateFlow()
-
-    private val _onlineCollection = MutableStateFlow<com.example.online.OnlineCollection?>(null)
-    val onlineCollection: StateFlow<com.example.online.OnlineCollection?> = _onlineCollection.asStateFlow()
-
-    private val _onlineLoading = MutableStateFlow(false)
-    val onlineLoading: StateFlow<Boolean> = _onlineLoading.asStateFlow()
-
-    // Home loading is separate from collection loading: one finishing
-    // must not hide the other's spinner.
-    private val _onlineHomeLoading = MutableStateFlow(false)
-    val onlineHomeLoading: StateFlow<Boolean> = _onlineHomeLoading.asStateFlow()
-
-    private var onlineHomeLoaded = false
-    private var onlineHomeJob: kotlinx.coroutines.Job? = null
-    private var onlineHomeToken = 0
-
-    fun loadOnlineHome(force: Boolean = false, preserveError: Boolean = false) {
-        if (onlineHomeLoaded && !force) return
-        // LaunchedEffect and setOnlineMode can both ask at once.
-        if (onlineHomeJob?.isActive == true && !force) return
-        onlineHomeJob?.cancel()
-        val token = ++onlineHomeToken
-        onlineHomeJob = viewModelScope.launch {
-            _onlineHomeLoading.value = true
-            try {
-                val shelves = com.example.online.YouTubeMusicBrowse.home()
-                if (token != onlineHomeToken) return@launch
-                _onlineShelves.value = shelves
-                // An empty home (consent/region hiccup) is not "loaded":
-                // retry next time the screen is entered.
-                onlineHomeLoaded = shelves.isNotEmpty()
-                // expireOnlineSession reloads anonymously right after
-                // posting its "session ended" notice; clearing the
-                // error here erased that notice before it was seen.
-                if (!preserveError) _onlineError.value = null
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                if (token == onlineHomeToken && !preserveError) {
-                    _onlineError.value = e.message ?: "Gagal memuat beranda online"
-                }
-            } finally {
-                if (token == onlineHomeToken) _onlineHomeLoading.value = false
-            }
-        }
-    }
-
-    // Pages opened from another collection (artist -> album -> ...)
-    // stack, so back returns to the previous page instead of dropping
-    // straight to home/search and losing it.
-    private val onlineCollectionStack =
-        mutableListOf<Pair<String, com.example.online.OnlineCollection>>()
-    private var onlineCollectionBrowseId: String? = null
-    private var onlineCollectionLoaded = false
-
-    fun openOnlineCollection(browseId: String) {
-        // Double-tap on the same card, or tapping the page already open.
-        if (browseId == onlineCollectionBrowseId &&
-            (_onlineLoading.value || onlineCollectionLoaded)
-        ) return
-        val current = _onlineCollection.value
-        val currentId = onlineCollectionBrowseId
-        if (current != null && currentId != null && onlineCollectionLoaded) {
-            onlineCollectionStack.add(currentId to current)
-            // Artist -> album -> artist cycles otherwise stack whole
-            // collection pages without bound; keep the newest pages.
-            while (onlineCollectionStack.size > 20) {
-                onlineCollectionStack.removeAt(0)
-            }
-        }
-        onlineCollectionBrowseId = browseId
-        onlineCollectionLoaded = false
-        val token = ++onlineCollectionToken
-        _onlineLoading.value = true
-        // Placeholder page so the tap shows a spinner (and a working
-        // back button) instead of silently staying on the old screen;
-        // on error it stays up so the error is visible there.
-        _onlineCollection.value =
-            com.example.online.OnlineCollection("", "", null, emptyList())
-        _onlineError.value = null
-        // Keep the job handle: backing out (or opening another page)
-        // must cancel the socket, not only invalidate the token and
-        // leave the request running until its read timeout.
-        onlineCollectionJob?.cancel()
-        onlineCollectionJob = viewModelScope.launch {
-            try {
-                val collection = com.example.online.YouTubeMusicBrowse.collection(browseId)
-                if (token == onlineCollectionToken) {
-                    _onlineCollection.value = collection
-                    onlineCollectionLoaded = true
-                }
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                if (token == onlineCollectionToken) {
-                    _onlineError.value = e.message ?: "Gagal membuka halaman"
-                }
-            } finally {
-                if (token == onlineCollectionToken) _onlineLoading.value = false
-            }
-        }
-    }
-
-    fun closeOnlineCollection() {
-        // Invalidate any in-flight load so backing out of the loading
-        // placeholder does not reopen the page when it lands.
-        onlineCollectionToken++
-        onlineCollectionJob?.cancel()
-        _onlineLoading.value = false
-        _onlineError.value = null
-        val previous = onlineCollectionStack.removeLastOrNull()
-        _onlineCollection.value = previous?.second
-        onlineCollectionBrowseId = previous?.first
-        onlineCollectionLoaded = previous != null
-    }
-
-    /** Plays a song and continues with its YouTube Music radio queue. */
-    fun playOnlineRadio(song: Song) {
-        val token = ++onlineRadioToken
-        val marked = song.copy(isFavorite = isOnlineFavorite(song))
-        playerController.playOnline(marked, listOf(marked))
-        onlineRadioJob?.cancel()
-        onlineRadioJob = viewModelScope.launch {
-            try {
-                val radio = com.example.online.YouTubeMusicBrowse.radio(
-                    com.example.online.YouTubeMusicClient.videoIdOf(song)
-                )
-                // Only extend if this radio request is still the latest
-                // and its song is still the one playing.
-                if (token == onlineRadioToken && radio.size > 1 &&
-                    playerController.currentSong.value?.path == song.path
-                ) {
-                    // The radio list's own entry for this song carries
-                    // the metadata a home/search card lacked (duration
-                    // 0, artist parsed from the card subtitle): merge
-                    // it in instead of discarding it, and re-read the
-                    // favorite flag in case it was toggled meanwhile.
-                    val self = radio.firstOrNull { it.id == song.id }
-                    val head = marked.copy(
-                        artist = if (marked.artist.isBlank() ||
-                            marked.artist == "Unknown"
-                        ) self?.artist ?: marked.artist else marked.artist,
-                        album = marked.album.ifBlank { self?.album ?: "" },
-                        duration = if (marked.duration > 0) marked.duration
-                            else self?.duration ?: 0L,
-                        customCoverUri = marked.customCoverUri ?: self?.customCoverUri,
-                        isFavorite = isOnlineFavorite(song)
-                    )
-                    val queue = listOf(head) + radio.filter { it.id != song.id }
-                        .map { it.copy(isFavorite = isOnlineFavorite(it)) }
-                    playerController.extendOnlineQueue(queue)
-                }
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                // Radio is best-effort; the song itself already plays.
-            }
-        }
-    }
-
-    // --- Online stage 4: Google login session + downloads ---
-
-    private val _downloadingIds = MutableStateFlow<Set<Long>>(emptySet())
-    val downloadingIds: StateFlow<Set<Long>> = _downloadingIds.asStateFlow()
-
-    // Download outcomes get their own message: they used to land in
-    // _onlineError, which the online screens only render when the
-    // shelf/search/collection list is empty, so a finished or failed
-    // download from a populated list gave no feedback at all.
-    private val _downloadMessage = MutableStateFlow<String?>(null)
-    val downloadMessage: StateFlow<String?> = _downloadMessage.asStateFlow()
-
-    fun clearDownloadMessage(message: String) {
-        if (_downloadMessage.value == message) _downloadMessage.value = null
-    }
-
-    // Session cookies live in their own prefs file, excluded from cloud
-    // backup and device transfer (see res/xml backup rules): the general
-    // flora_prefs file is backed up, and Google session cookies must not
-    // leave the device that way.
-    private fun sessionPrefs() = getApplication<Application>()
-        .getSharedPreferences("flora_session", android.content.Context.MODE_PRIVATE)
-
-    private fun legacyPrefs() = getApplication<Application>()
-        .getSharedPreferences("flora_prefs", android.content.Context.MODE_PRIVATE)
-
-    /** Removes every stored copy of the session, including a legacy
-     *  flora_prefs copy: leaving that behind let the next startup
-     *  migrate a logged-out/expired session straight back in. */
-    private fun clearStoredSession(): Boolean {
-        // commit() can fail (disk full): a silently failed clear
-        // resurrects the logged-out/expired session on next startup,
-        // so retry each file once and report the outcome.
-        fun commitOnce(edit: () -> android.content.SharedPreferences.Editor): Boolean =
-            edit().commit() || edit().commit()
-        val sessionCleared = commitOnce {
-            sessionPrefs().edit().remove("ytm_cookies").remove("ytm_auth_user")
-        }
-        val legacyCleared = commitOnce {
-            legacyPrefs().edit().remove("ytm_cookies")
-        }
-        com.example.online.YouTubeMusicClient.setSession(null, 0)
-        _onlineLoggedIn.value = false
-        return sessionCleared && legacyCleared
-    }
-
-    fun restoreOnlineSession() {
-        val prefs = sessionPrefs()
-        val stored = prefs.getString("ytm_cookies", null)
-        // A session saved by an older build lives in flora_prefs, which
-        // is backed up: always remove that copy, and only fall back to
-        // it when the dedicated store has nothing usable (previously a
-        // corrupt flora_session entry shadowed a valid legacy session
-        // and left the legacy cookies in the backed-up file forever).
-        val legacy = legacyPrefs().getString("ytm_cookies", null)
-        if (legacy != null) legacyPrefs().edit().remove("ytm_cookies").commit()
-        val client = com.example.online.YouTubeMusicClient
-        val cookies = when {
-            client.hasUsableSession(stored) -> stored
-            client.hasUsableSession(legacy) -> legacy
-            else -> null
-        }
-        if (cookies != null) {
-            val authUser = if (cookies === stored) {
-                prefs.getInt("ytm_auth_user", 0).coerceIn(0, 99)
-            } else 0
-            val kept = client.setSession(cookies, authUser)
-            // Persist exactly what requests send: a migrated legacy
-            // session, or a stored string still carrying empty
-            // duplicate cookie copies from the WebView jar.
-            if (kept != null && kept != stored) {
-                prefs.edit().putString("ytm_cookies", kept)
-                    .putInt("ytm_auth_user", authUser).commit()
-            }
-            _onlineLoggedIn.value = true
-        } else if (stored != null || legacy != null) {
-            // Unusable stored session: drop it instead of showing
-            // "logged in" while every request goes out broken.
-            clearStoredSession()
-        }
-    }
-
-    /** Drops online data fetched under the previous session state, so a
-     *  request started before login/logout cannot land afterwards and
-     *  mark the other state's home/search as loaded. */
-    private fun invalidateOnlineSessionData() {
-        onlineHomeJob?.cancel()
-        onlineHomeToken++
-        onlineHomeLoaded = false
-        _onlineHomeLoading.value = false
-        _onlineShelves.value = emptyList()
-        onlineSearchJob?.cancel()
-        onlineSearchToken++
-        _onlineSearching.value = false
-        _onlineResults.value = emptyList()
-        _onlineCards.value = emptyList()
-        onlineCollectionToken++
-        onlineCollectionJob?.cancel()
-        _onlineLoading.value = false
-        _onlineCollection.value = null
-        onlineCollectionStack.clear()
-        onlineCollectionBrowseId = null
-        onlineCollectionLoaded = false
-        // A radio queue fetched under the old session must not extend
-        // the queue after login/logout either; it has no job handle,
-        // so the token is its only guard. The stale error (e.g. the
-        // "session ended" notice) also goes: expireOnlineSession sets
-        // its message after calling this.
-        onlineRadioToken++
-        onlineRadioJob?.cancel()
-        _onlineError.value = null
-    }
-
-    /** The server rejected the stored session (401): drop it instead of
-     *  showing "logged in" while home/search keep failing, and fall back
-     *  to anonymous. Ignored if a newer login already replaced it.
-     *  Session writes use commit(), not apply(): apply() is async, so a
-     *  force-kill right after logout could resurrect the session (and
-     *  right after login could lose it). */
-    private fun expireOnlineSession(expiredCookies: String) {
-        if (com.example.online.YouTubeMusicClient.sessionCookies != expiredCookies) return
-        // Clear the WebView jar too, like logout: the login screen
-        // resumes an already-started login from the existing jar
-        // (rotation), and a dead session left there would silently
-        // sign itself back in and be captured again.
-        val cookieManager = android.webkit.CookieManager.getInstance()
-        cookieManager.removeAllCookies { cookieManager.flush() }
-        android.webkit.WebStorage.getInstance().deleteAllData()
-        invalidateOnlineSessionData()
-        clearStoredSession()
-        _onlineError.value = "Sesi YouTube Music berakhir, masuk lagi di Pengaturan"
-        if (_onlineMode.value) loadOnlineHome(preserveError = true)
-    }
-
-    /** Returns whether the session was actually saved, so the login
-     *  screen can stay put and offer a retry instead of navigating
-     *  away as if login had succeeded. */
-    fun saveOnlineSession(cookies: String, authUser: Int = 0): Boolean {
-        if (!com.example.online.YouTubeMusicClient.hasUsableSession(cookies)) return false
-        invalidateOnlineSessionData()
-        val index = authUser.coerceIn(0, 99)
-        // Persist the sanitized string requests will actually send,
-        // not the raw jar string with its empty duplicate copies.
-        val kept = com.example.online.YouTubeMusicClient
-            .setSession(cookies, index) ?: cookies
-        val saved = sessionPrefs().edit().putString("ytm_cookies", kept)
-            .putInt("ytm_auth_user", index).commit()
-        legacyPrefs().edit().remove("ytm_cookies").commit()
-        if (!saved) {
-            // commit() failed (disk full): showing "logged in" for a
-            // session that vanishes on restart is worse than saying
-            // so now. Roll back to anonymous like an expired session.
-            clearStoredSession()
-            _onlineError.value =
-                "Sesi gagal disimpan di perangkat, periksa ruang penyimpanan lalu masuk lagi"
-            if (_onlineMode.value) loadOnlineHome(preserveError = true)
-            return false
-        }
-        _onlineLoggedIn.value = true
-        if (_onlineMode.value) loadOnlineHome()
-        return true
-    }
-
-    fun logoutOnline() {
-        // removeAllCookies is asynchronous: flushing immediately can
-        // persist the cookies it is about to delete, resurrecting the
-        // account on the next login. Flush in its callback instead,
-        // and clear WebView storage so the account chooser does not
-        // silently sign the same account back in.
-        val cookieManager = android.webkit.CookieManager.getInstance()
-        cookieManager.removeAllCookies { cookieManager.flush() }
-        android.webkit.WebStorage.getInstance().deleteAllData()
-        invalidateOnlineSessionData()
-        val cleared = clearStoredSession()
-        if (!cleared) {
-            // In-memory session is gone either way, but a failed
-            // disk clear can resurrect it on next startup; say so
-            // instead of pretending the logout fully stuck.
-            _onlineError.value =
-                "Sesi keluar, tapi gagal dihapus dari penyimpanan; periksa ruang penyimpanan"
-            if (_onlineMode.value) loadOnlineHome(preserveError = true)
-            return
-        }
-        if (_onlineMode.value) loadOnlineHome()
-    }
-
-    private val downloadJobs = mutableMapOf<Long, kotlinx.coroutines.Job>()
-
-    // At most two transfers at once: tapping download on a whole
-    // playlist used to start every chunked transfer in parallel,
-    // saturating the link so they throttled/failing each other.
-    // Queued songs keep their spinner and can still be cancelled.
-    private val downloadSemaphore = Semaphore(2)
-
-    /** Downloads an online song into the local library folder. */
-    fun downloadOnlineSong(song: Song) {
-        if (_downloadingIds.value.contains(song.id)) return
-        _downloadingIds.value = _downloadingIds.value + song.id
-        downloadJobs[song.id] = viewModelScope.launch {
-            try {
-                downloadSemaphore.withPermit {
-                    val result = com.example.online.OnlineDownloader.download(
-                        getApplication<Application>(), song
-                    )
-                    if (!result.startsWith("content://")) {
-                        android.media.MediaScannerConnection.scanFile(
-                            getApplication<Application>(), arrayOf(result), null, null
-                        )
-                    }
-                    _downloadMessage.value =
-                        "Unduhan selesai: ${song.title} (Music/Flora)"
-                }
-            } catch (e: com.example.online.OnlineDownloader.AlreadyDownloadedException) {
-                _downloadMessage.value = e.message
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                _downloadMessage.value = "Unduhan dibatalkan: ${song.title}"
-                throw e
-            } catch (e: Exception) {
-                _downloadMessage.value = "Unduhan gagal: ${e.message}"
-            } finally {
-                _downloadingIds.value = _downloadingIds.value - song.id
-                downloadJobs.remove(song.id)
-            }
-        }
-    }
-
-    /** Cancels a running download; the partial file is deleted. */
-    fun cancelDownload(songId: Long) {
-        downloadJobs[songId]?.cancel()
-    }
-
     // Playlist operations
-    /** onResult: true = created, false = name already taken,
-     *  null = failed. The dialogs used to close immediately, so a
-     *  duplicate (or failed) create looked like success. */
-    fun createPlaylist(name: String, onResult: (Boolean?) -> Unit = {}) {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) {
-            onResult(null)
-            return
-        }
+    fun createPlaylist(name: String) {
         viewModelScope.launch {
-            try {
-                onResult(repository.createPlaylist(trimmed))
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                onResult(null)
-            }
+            repository.createPlaylist(name)
         }
     }
 
-    fun deletePlaylist(playlistId: Long, onResult: (Boolean) -> Unit = {}) {
-        if (_selectedPlaylistId.value == playlistId) {
-            _selectedPlaylistId.value = null
-        }
+    fun deletePlaylist(playlistId: Long) {
         viewModelScope.launch {
-            // Report failure: the UI used to navigate away/close the
-            // dialog as if deleted, then the playlist reappeared.
-            try {
-                repository.deletePlaylist(playlistId)
-                onResult(true)
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                onResult(false)
-            }
+            repository.deletePlaylist(playlistId)
         }
     }
 
-    /** onResult: true = added, false = already in the playlist,
-     *  null = failed. The dialog used to toast "berhasil ditambahkan"
-     *  immediately, even for a song that was already a member. */
-    fun addSongToPlaylist(
-        playlistId: Long,
-        songId: Long,
-        onResult: (Boolean?) -> Unit = {}
-    ) {
-        // Online songs (negative ids) have no local row to join against;
-        // inserting would create orphan playlist entries.
-        if (songId < 0) {
-            onResult(null)
-            return
-        }
+    fun addSongToPlaylist(playlistId: Long, songId: Long) {
         viewModelScope.launch {
-            try {
-                onResult(repository.addSongToPlaylist(playlistId, songId))
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                onResult(null)
-            }
+            repository.addSongToPlaylist(playlistId, songId)
         }
     }
 
-    fun removeSongFromPlaylist(
-        playlistId: Long,
-        songId: Long,
-        onResult: (Boolean) -> Unit = {}
-    ) {
+    fun removeSongFromPlaylist(playlistId: Long, songId: Long) {
         viewModelScope.launch {
-            try {
-                repository.removeSongFromPlaylist(playlistId, songId)
-                onResult(true)
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                onResult(false)
-            }
+            repository.removeSongFromPlaylist(playlistId, songId)
         }
     }
 
@@ -1512,8 +895,7 @@ class MusicViewModel(
         newDiscNumber: String,
         newYear: Int,
         newComment: String,
-        newCustomCoverUri: String?,
-        removeCover: Boolean = false
+        newCustomCoverUri: String?
     ) {
         val app = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
@@ -1564,37 +946,14 @@ class MusicViewModel(
                         if (pending.year > 0) tag.setField(FieldKey.YEAR, pending.year.toString()) else tag.deleteField(FieldKey.YEAR)
                         if (pending.comment.isNotBlank()) tag.setField(FieldKey.COMMENT, pending.comment) else tag.deleteField(FieldKey.COMMENT)
                         
-                        if (removeCover) {
-                            tag.deleteArtworkField()
-                        } else if (pending.customCoverUri != null) {
+                        if (pending.customCoverUri != null) {
                             try {
                                 val uri = Uri.parse(pending.customCoverUri)
                                 app.contentResolver.openInputStream(uri)?.use { inputStream ->
-                                    // Capped like the display reads: a
-                                    // huge picked image (or a stale
-                                    // oversized URI from before the
-                                    // picker check) read unbounded
-                                    // here could OOM on any metadata
-                                    // save. Throwing skips only the
-                                    // artwork embed; the old embedded
-                                    // cover stays.
-                                    val out = java.io.ByteArrayOutputStream()
-                                    val buffer = ByteArray(64 * 1024)
-                                    while (true) {
-                                        val read = inputStream.read(buffer)
-                                        if (read < 0) break
-                                        if (out.size() + read > 16 * 1024 * 1024) {
-                                            throw IllegalStateException("Cover terlalu besar")
-                                        }
-                                        out.write(buffer, 0, read)
-                                    }
-                                    val bytes = out.toByteArray()
+                                    val bytes = inputStream.readBytes()
                                     val artwork = ArtworkFactory.getNew()
                                     artwork.binaryData = bytes
-                                    // PNG/WebP covers were embedded
-                                    // labeled jpeg; strict players
-                                    // then refuse the artwork.
-                                    artwork.mimeType = app.contentResolver.getType(uri) ?: "image/jpeg"
+                                    artwork.mimeType = "image/jpeg"
                                     tag.deleteArtworkField()
                                     tag.setField(artwork)
                                 }
@@ -1624,11 +983,7 @@ class MusicViewModel(
                     dateModified = if (fileUpdated) File(pending.path).lastModified() / 1000 else currentSong.dateModified
                 )
 
-                // Column-only update: `updated` derives from a snapshot
-                // taken before the (slow) file write, and a full-row
-                // update would revert a favorite toggle or play count
-                // that landed meanwhile.
-                repository.updateSongMetadata(updated)
+                repository.updateSong(updated)
                 if (lyricsEdited) {
                     // Drop cached online lyrics so they cannot resurface for this track.
                     try {
@@ -1638,11 +993,7 @@ class MusicViewModel(
                     }
                     ManualLyricsStore.mark(app, songId, maxOf(nowSeconds(), updated.dateModified))
                 }
-                // Refresh from the stored row, not the stale snapshot:
-                // its favorite/play-count may predate toggles and plays
-                // that landed during the file write.
-                val stored = repository.getSongById(songId) ?: updated
-                playerController.refreshSongs(listOf(stored))
+                playerController.refreshSongs(listOf(updated))
             }
         }
     }
@@ -1658,11 +1009,6 @@ class MusicViewModel(
     }
 
     override fun onCleared() {
-        if (com.example.online.YouTubeMusicClient.onSessionUnauthorized ===
-            sessionUnauthorizedHandler
-        ) {
-            com.example.online.YouTubeMusicClient.onSessionUnauthorized = null
-        }
         super.onCleared()
         mainHandler.removeCallbacks(quickScanRunnable)
         mediaObserver?.let { observer ->

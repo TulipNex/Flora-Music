@@ -474,13 +474,13 @@ fun LyricsSettingsScreen(
         }
 
         val activeColor = if (lyricsUseDominantColor) {
-            artDominantColor?.readableOnDarkBackground() ?: Color(android.graphics.Color.parseColor("#10B981"))
+            artDominantColor ?: Color(android.graphics.Color.parseColor("#10B981"))
         } else {
             try { Color(android.graphics.Color.parseColor(lyricsActiveFontColor)) } catch(e: Exception) { Color.White }
         }
         
         val otherColor = if (lyricsUseDominantColor) {
-            (artDominantColor?.readableOnDarkBackground() ?: Color(android.graphics.Color.parseColor("#10B981"))).copy(alpha = 0.5f)
+            (artDominantColor ?: Color(android.graphics.Color.parseColor("#10B981"))).copy(alpha = 0.5f)
         } else {
             try { Color(android.graphics.Color.parseColor(lyricsOtherFontColor)) } catch(e: Exception) { Color.Gray }
         }
