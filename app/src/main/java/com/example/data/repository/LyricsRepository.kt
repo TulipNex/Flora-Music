@@ -239,8 +239,12 @@ class LyricsRepository(
     }
 
     private fun lyricsFromSong(song: Song): LyricsData? {
-        val rawEmbedded = song.lyricsSynced ?: song.lyricsEmbedded
-        if (!rawEmbedded.isNullOrBlank()) {
+        // Try the synced text first, then the embedded text: an empty
+        // or metadata-only sidecar .lrc lands in lyricsSynced as ""
+        // (not null), and `?:` alone let it hide usable embedded
+        // lyrics behind "not available".
+        for (rawEmbedded in listOf(song.lyricsSynced, song.lyricsEmbedded)) {
+            if (rawEmbedded.isNullOrBlank()) continue
             val parsedState = LyricsParser.parse(rawEmbedded)
             val lines = when (parsedState) {
                 is LyricState.Synced -> parsedState.lines

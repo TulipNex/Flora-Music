@@ -21,29 +21,40 @@ class AudioArtworkFetcher(
 ) : Fetcher {
 
     override suspend fun fetch(): FetchResult? {
-        // Online songs carry their cover as an http(s) URL.
+        // Online songs carry their cover as an http(s) URL. Bounded
+        // like the full player's loader: readBytes() without a cap or
+        // timeout let one huge/stalled cover OOM or hang every list
+        // row and the mini player. Failure falls through to the
+        // embedded artwork instead of giving up outright.
         if (!artwork.customCoverUri.isNullOrEmpty() &&
             artwork.customCoverUri.startsWith("http")
         ) {
             try {
-                val bytes = java.net.URL(artwork.customCoverUri).openStream().use { it.readBytes() }
-                val buffer = Buffer().write(bytes)
-                return SourceResult(
-                    source = ImageSource(source = buffer, context = options.context),
-                    mimeType = null,
-                    dataSource = DataSource.NETWORK
-                )
+                val connection = java.net.URL(artwork.customCoverUri).openConnection().apply {
+                    connectTimeout = 10_000
+                    readTimeout = 10_000
+                }
+                val bytes = connection.getInputStream().use { readCapped(it) }
+                if (bytes != null) {
+                    val buffer = Buffer().write(bytes)
+                    return SourceResult(
+                        source = ImageSource(source = buffer, context = options.context),
+                        mimeType = null,
+                        dataSource = DataSource.NETWORK
+                    )
+                }
             } catch (e: Exception) {
-                return null
+                // fall through
             }
         }
-        if (!artwork.customCoverUri.isNullOrEmpty()) {
+        if (!artwork.customCoverUri.isNullOrEmpty() &&
+            !artwork.customCoverUri.startsWith("http")
+        ) {
             try {
                 val uri = android.net.Uri.parse(artwork.customCoverUri)
-                val inputStream = options.context.contentResolver.openInputStream(uri)
-                if (inputStream != null) {
-                    val buffer = okio.Buffer().readFrom(inputStream)
-                    inputStream.close()
+                val bytes = options.context.contentResolver.openInputStream(uri)?.use { readCapped(it) }
+                if (bytes != null) {
+                    val buffer = Buffer().write(bytes)
                     return SourceResult(
                         source = ImageSource(source = buffer, context = options.context),
                         mimeType = null,
@@ -68,7 +79,11 @@ class AudioArtworkFetcher(
             }
         }
 
+        // Online paths have no embedded artwork; asking the
+        // retriever only throws.
+        if (artwork.path.startsWith("ytm://")) return null
         val bytes = MusicScanner.getArtworkBytes(artwork.path) ?: return null
+        if (bytes.size > MAX_ARTWORK_BYTES) return null
         val buffer = Buffer().write(bytes)
         return SourceResult(
             source = ImageSource(source = buffer, context = options.context),
@@ -82,4 +97,19 @@ class AudioArtworkFetcher(
             return AudioArtworkFetcher(data, options)
         }
     }
+}
+
+private const val MAX_ARTWORK_BYTES = 16 * 1024 * 1024
+
+/** Null when the stream exceeds the cap, instead of buffering it all. */
+private fun readCapped(input: java.io.InputStream): ByteArray? {
+    val out = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(64 * 1024)
+    while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        if (out.size() + read > MAX_ARTWORK_BYTES) return null
+        out.write(buffer, 0, read)
+    }
+    return out.toByteArray()
 }

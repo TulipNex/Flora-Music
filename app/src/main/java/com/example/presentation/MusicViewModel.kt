@@ -980,14 +980,21 @@ class MusicViewModel(
         onlineSearchJob = viewModelScope.launch {
             _onlineSearching.value = true
             _onlineError.value = null
+            // Clear the previous query's results up front (the spinner
+            // covers the screen meanwhile): a failed search otherwise
+            // left the old results standing under the new query, with
+            // the error hidden because the lists were non-empty.
+            _onlineResults.value = emptyList()
+            _onlineCards.value = emptyList()
             try {
-                val (songs, cards) = com.example.online.YouTubeMusicBrowse.searchAll(q)
+                val result = com.example.online.YouTubeMusicBrowse.searchAll(q)
                 if (token != onlineSearchToken) return@launch
-                _onlineResults.value = songs
-                _onlineCards.value = cards
-                if (songs.isEmpty() && cards.isEmpty()) {
-                    _onlineError.value = "Tidak ada hasil untuk \"$q\""
-                }
+                _onlineResults.value = result.songs
+                _onlineCards.value = result.cards
+                _onlineError.value = result.partialError
+                    ?: if (result.songs.isEmpty() && result.cards.isEmpty()) {
+                        "Tidak ada hasil untuk \"$q\""
+                    } else null
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 if (token == onlineSearchToken) {
@@ -1082,6 +1089,11 @@ class MusicViewModel(
         val currentId = onlineCollectionBrowseId
         if (current != null && currentId != null && onlineCollectionLoaded) {
             onlineCollectionStack.add(currentId to current)
+            // Artist -> album -> artist cycles otherwise stack whole
+            // collection pages without bound; keep the newest pages.
+            while (onlineCollectionStack.size > 20) {
+                onlineCollectionStack.removeAt(0)
+            }
         }
         onlineCollectionBrowseId = browseId
         onlineCollectionLoaded = false
@@ -1305,8 +1317,11 @@ class MusicViewModel(
         if (_onlineMode.value) loadOnlineHome(preserveError = true)
     }
 
-    fun saveOnlineSession(cookies: String, authUser: Int = 0) {
-        if (!com.example.online.YouTubeMusicClient.hasUsableSession(cookies)) return
+    /** Returns whether the session was actually saved, so the login
+     *  screen can stay put and offer a retry instead of navigating
+     *  away as if login had succeeded. */
+    fun saveOnlineSession(cookies: String, authUser: Int = 0): Boolean {
+        if (!com.example.online.YouTubeMusicClient.hasUsableSession(cookies)) return false
         invalidateOnlineSessionData()
         val index = authUser.coerceIn(0, 99)
         // Persist the sanitized string requests will actually send,
@@ -1324,10 +1339,11 @@ class MusicViewModel(
             _onlineError.value =
                 "Sesi gagal disimpan di perangkat, periksa ruang penyimpanan lalu masuk lagi"
             if (_onlineMode.value) loadOnlineHome(preserveError = true)
-            return
+            return false
         }
         _onlineLoggedIn.value = true
         if (_onlineMode.value) loadOnlineHome()
+        return true
     }
 
     fun logoutOnline() {

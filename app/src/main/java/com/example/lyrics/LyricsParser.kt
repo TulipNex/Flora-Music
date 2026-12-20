@@ -4,11 +4,17 @@ import java.util.regex.Pattern
 
 object LyricsParser {
     // Regex to match timestamp patterns like [00:12.34], [0:12.3],
-    // [00:12], or [1:02:03] (optional hours). One-digit minutes/fractions
-    // and hour forms occur in real LRC files and previously made those
-    // lines (or the whole file) unparseable.
+    // [00:12], [00:12:34] (colon fraction, the other common LRC
+    // spelling), or [1:02:03.50] (hours, only with a fraction).
+    // Reading [00:12:34] as hours:minutes:seconds put every such line
+    // at 12:34 instead of 0:12.34; a three-group stamp without a
+    // fraction is mm:ss:xx in LRC, and songs past an hour write
+    // minutes past 59 ([62:03.00]).
     private val TIMESTAMP_PATTERN: Pattern =
-        Pattern.compile("\\[(?:(\\d{1,3}):)?(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]")
+        Pattern.compile(
+            "\\[(?:(\\d{1,3}):(\\d{2}):(\\d{2})[.:](\\d{1,3})" +
+                "|(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?)\\]"
+        )
 
     // Enhanced-LRC word timestamps embedded in the line text, e.g.
     // "[00:12.00]<00:12.00>word <00:12.50>word"; they are timing, not text.
@@ -98,10 +104,12 @@ object LyricsParser {
             while (pos < trimmed.length) {
                 matcher.region(pos, trimmed.length)
                 if (!matcher.lookingAt()) break
+                // Groups 1-4: h:mm:ss.frac; groups 5-7: mm:ss[.frac]
+                // (the fraction separator may be ':' as in [00:12:34]).
                 val hours = matcher.group(1)?.toLongOrNull() ?: 0L
-                val minStr = matcher.group(2) ?: "0"
-                val secStr = matcher.group(3) ?: "0"
-                val msStr = matcher.group(4) ?: "0"
+                val minStr = matcher.group(2) ?: matcher.group(5) ?: "0"
+                val secStr = matcher.group(3) ?: matcher.group(6) ?: "0"
+                val msStr = matcher.group(4) ?: matcher.group(7) ?: "0"
 
                 val minutes = minStr.toLongOrNull() ?: 0L
                 val seconds = secStr.toLongOrNull() ?: 0L

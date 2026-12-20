@@ -150,12 +150,30 @@ internal fun ttmlToLines(ttml: String): List<LyricLine> {
 internal fun textToLines(text: String): List<LyricLine> =
     when (val state = LyricsParser.parse(text)) {
         is LyricState.Synced -> state.lines
-        is LyricState.Static -> state.text.lines()
-            .map { it.trim() }
-            // LRC metadata tags ([ti:...], [ar:...], [offset:...]) are not
-            // sung text; plain results carrying them showed them as lines.
-            .filter { it.isNotBlank() && !it.matches(LRC_METADATA_TAG) }
-            .map { LyricLine(0, it) }
+        is LyricState.Static -> {
+            // Keep one blank line between stanzas: dropping every blank
+            // turned plain lyrics (YouTube/LRCLib) into one solid block,
+            // unlike the embedded-plain path which keeps them.
+            val lines = mutableListOf<LyricLine>()
+            for (raw in state.text.lines()) {
+                val line = raw.trim()
+                // LRC metadata tags ([ti:...], [ar:...], [offset:...])
+                // are not sung text; plain results carrying them showed
+                // them as lines.
+                if (line.matches(LRC_METADATA_TAG)) continue
+                if (line.isBlank()) {
+                    if (lines.isNotEmpty() && lines.last().text.isNotBlank()) {
+                        lines.add(LyricLine(0, ""))
+                    }
+                } else {
+                    lines.add(LyricLine(0, line))
+                }
+            }
+            while (lines.lastOrNull()?.text?.isBlank() == true) {
+                lines.removeAt(lines.lastIndex)
+            }
+            lines
+        }
         else -> emptyList()
     }
 
@@ -472,10 +490,19 @@ internal class LrcLibProvider : VariantLyricsProvider {
             return if (durationSec > 0 && !d.isNaN()) kotlin.math.abs(d - durationSec)
             else Double.MAX_VALUE
         }
+        // Closest title first, then duration (as Binimum already did):
+        // metadataMatches only needs one shared title token, so a remix
+        // or "Title (Live)" at a marginally closer duration beat the
+        // exact-title entry and was cached as this song's lyrics.
+        val byTitleThenDuration = compareByDescending<JSONObject> {
+            titleSimilarity(it.optString("trackName"), song.title)
+        }.thenBy { durationDiff(it) }
         if (durationSec <= 0) {
             // No duration to judge versions by: prefer a synced result.
-            val pick = candidates.firstOrNull { it.optString("syncedLyrics").isNotBlank() }
-                ?: candidates.first()
+            val pick = candidates
+                .filter { it.optString("syncedLyrics").isNotBlank() }
+                .minWithOrNull(byTitleThenDuration)
+                ?: candidates.minWithOrNull(byTitleThenDuration)!!
             return pick to true
         }
         val syncedOk = candidates.filter {
@@ -483,13 +510,13 @@ internal class LrcLibProvider : VariantLyricsProvider {
                 durationDiff(it) <= SYNCED_DURATION_TOLERANCE_SEC
         }
         if (syncedOk.isNotEmpty()) {
-            return syncedOk.minByOrNull { durationDiff(it) }!! to true
+            return syncedOk.minWithOrNull(byTitleThenDuration)!! to true
         }
         // Only other versions left: take the closest plain text, and do
         // not trust its synced timing. A synced-only far version is
         // rejected outright instead of caching wrong-timing lyrics.
         val plain = candidates.filter { it.optString("plainLyrics").isNotBlank() }
-        return plain.minByOrNull { durationDiff(it) }?.let { it to false }
+        return plain.minWithOrNull(byTitleThenDuration)?.let { it to false }
     }
 
     private fun JSONObject.hasLyrics(): Boolean =
@@ -540,14 +567,22 @@ internal class KuGouProvider : VariantLyricsProvider {
                 song.duration <= 0 || candidateDuration <= 0 ||
                     kotlin.math.abs(candidateDuration - song.duration) <= DURATION_TOLERANCE_MS
             }
-            .sortedBy { candidate ->
-                val candidateDuration = candidate.optLong("duration", 0L)
-                if (song.duration > 0 && candidateDuration > 0) {
-                    kotlin.math.abs(candidateDuration - song.duration)
-                } else {
-                    Long.MAX_VALUE
+            // Closest title first, then duration (as Binimum/LRCLib):
+            // one shared title token passes metadataMatches, so a
+            // same-duration remix/live candidate could win on duration
+            // alone and be cached as this song's lyrics.
+            .sortedWith(
+                compareByDescending<JSONObject> {
+                    titleSimilarity(it.optString("song"), song.title)
+                }.thenBy { candidate ->
+                    val candidateDuration = candidate.optLong("duration", 0L)
+                    if (song.duration > 0 && candidateDuration > 0) {
+                        kotlin.math.abs(candidateDuration - song.duration)
+                    } else {
+                        Long.MAX_VALUE
+                    }
                 }
-            }
+            )
 
         for (candidate in ordered.take(3)) {
             val id = candidate.optLong("id", 0L)

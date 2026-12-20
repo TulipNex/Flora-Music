@@ -33,6 +33,14 @@ data class OnlineCard(
 
 data class OnlineShelf(val title: String, val cards: List<OnlineCard>)
 
+/** Mixed search outcome; [partialError] is set when one side (songs
+ *  or cards) failed but the other still returned results. */
+data class OnlineSearchResult(
+    val songs: List<Song>,
+    val cards: List<OnlineCard>,
+    val partialError: String? = null
+)
+
 data class OnlineCollection(
     val title: String,
     val subtitle: String,
@@ -94,7 +102,7 @@ object YouTubeMusicBrowse {
     }
 
     /** Mixed search: songs plus album/artist/playlist cards. */
-    suspend fun searchAll(query: String): Pair<List<Song>, List<OnlineCard>> =
+    suspend fun searchAll(query: String): OnlineSearchResult =
         coroutineScope {
             // Parallel, and one side failing does not lose the other.
             // Cancellation is never swallowed, and if both sides fail the
@@ -144,7 +152,21 @@ object YouTubeMusicBrowse {
                 throw songsResult.exceptionOrNull()
                     ?: IllegalStateException("Pencarian gagal")
             }
-            songsResult.getOrDefault(emptyList()) to cardsResult.getOrDefault(emptyList())
+            // One side failing used to be swallowed whole: the user
+            // saw cards with an empty "Lagu" list (or songs with no
+            // cards row) and no hint anything had failed.
+            val partialError = when {
+                songsResult.isFailure ->
+                    "Daftar lagu gagal dimuat. Periksa koneksi lalu cari lagi."
+                cardsResult.isFailure ->
+                    "Album, artis & playlist gagal dimuat. Periksa koneksi lalu cari lagi."
+                else -> null
+            }
+            OnlineSearchResult(
+                songsResult.getOrDefault(emptyList()),
+                cardsResult.getOrDefault(emptyList()),
+                partialError
+            )
         }
 
     /** A card that opens as an album/artist/playlist page. A song
@@ -295,8 +317,15 @@ object YouTubeMusicBrowse {
             val artist = item.optJSONObject("shortBylineText")?.let { runsText(it) }
                 ?.trim()?.takeIf { it.isNotBlank() }
                 ?: byline.firstOrNull()?.takeIf { it.isNotBlank() } ?: "Unknown"
+            // Video entries put a view count where songs put the
+            // album ("Artist • 1,2 jt x ditonton • Year"): that text
+            // is not an album name.
             val album = byline.getOrNull(1)
-                ?.takeUnless { it.matches(Regex("""\d{4}""")) } ?: ""
+                ?.takeUnless {
+                    it.matches(Regex("""\d{4}""")) ||
+                        it.contains("ditonton") || it.contains("views") ||
+                        it.contains("pemutaran")
+                } ?: ""
             val duration = item.optJSONObject("lengthText")?.let { runsText(it) }
                 ?.let { parseDuration(it) } ?: 0L
             val thumb = findThumbnail(item)?.replace(Regex("""=w\d+-h\d+"""), "=w544-h544")

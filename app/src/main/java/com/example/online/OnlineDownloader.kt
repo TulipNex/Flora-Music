@@ -94,14 +94,15 @@ object OnlineDownloader {
         val stream = YouTubeMusicClient.stream(videoId)
         // Fail before writing anything when the file clearly does
         // not fit, instead of a partial download, three write
-        // retries and a raw disk-full message. A zero/failed stat
-        // never blocks the download.
+        // retries and a raw disk-full message. Only a failed stat
+        // never blocks the download: zero free bytes is a real
+        // answer, not a stat failure.
         if (stream.contentLength > 0) {
             val available = runCatching {
                 StatFs(Environment.getExternalStorageDirectory().path)
                     .availableBytes
-            }.getOrDefault(0L)
-            if (available in 1 until stream.contentLength) {
+            }.getOrDefault(-1L)
+            if (available in 0 until stream.contentLength) {
                 throw IllegalStateException(
                     "Penyimpanan tidak cukup untuk unduhan ini"
                 )
@@ -139,7 +140,13 @@ object OnlineDownloader {
         var stream = initialStream
         var out = openOut()
         var offset = 0L
-        var total = -1L
+        // Seed the expected total from the player response: when a
+        // chunk answer carries no usable total (Content-Range
+        // ".../*" or missing, chunked 200), an empty chunk or a 416
+        // mid-file used to read as end-of-file and the truncated
+        // download was published as complete. A total the server
+        // itself reports in a later chunk still overrides this.
+        var total = initialStream.contentLength.takeIf { it > 0 } ?: -1L
         var failures = 0
         var reResolves = 0
         var offsetAtLastReResolve = -1L
@@ -165,20 +172,44 @@ object OnlineDownloader {
             val cancelHandler = currentCoroutineContext().job
                 .invokeOnCompletion { cause -> if (cause is CancellationException) call.cancel() }
             var fullBodyUnknownLength = false
-            var forbidden = false
+            // The URL itself looks dead (403, a 416 before the known
+            // end of file, a non-audio answer): re-resolve a fresh
+            // one instead of retrying this URL or giving up.
+            var reResolve = false
             try {
                 call.execute().use { resp ->
-                    // Range past the end of the file: done, if we got bytes.
-                    if (resp.code == 416 && offset > 0) {
+                    // Range past the end of the file: done, if we got
+                    // bytes and no known total says more is missing.
+                    // A 416 before the known total is a dead URL, not
+                    // the end of the song.
+                    if (resp.code == 416 && offset > 0 &&
+                        (total < 0 || offset >= total)
+                    ) {
                         done = true
                         return@use
                     }
-                    if (resp.code == 403) forbidden = true
-                    if (resp.code == 403 || resp.code == 429 || resp.code >= 500) {
+                    if (resp.code == 403 || resp.code == 416) reResolve = true
+                    if (resp.code == 403 || resp.code == 416 ||
+                        resp.code == 429 || resp.code >= 500
+                    ) {
                         throw IOException("HTTP ${resp.code}")
                     }
                     if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
                     val body = resp.body ?: throw IllegalStateException("Respons kosong")
+                    // A consent/captcha/error page answered with 200
+                    // used to be written out as the song and then
+                    // blocked every re-download as "already in the
+                    // library". Only audio (or an untyped binary body)
+                    // may land in the file.
+                    val contentType = body.contentType()
+                    if (contentType != null && contentType.type != "audio" &&
+                        !(contentType.type == "application" &&
+                            contentType.subtype.contains("octet-stream")) &&
+                        contentType.type != "binary"
+                    ) {
+                        reResolve = true
+                        throw IOException("Tipe konten tidak valid: $contentType")
+                    }
                     if (resp.code == 200) {
                         // Server ignored the Range header and sent the
                         // file from byte 0; the already-written prefix
@@ -244,7 +275,7 @@ object OnlineDownloader {
                 // too, and retrying a dead URL three times then
                 // discarding the whole file helps nobody.
                 if (offset > offsetAtLastReResolve) reResolves = 0
-                if (forbidden && reResolves < 3) {
+                if (reResolve && reResolves < 3) {
                     // The resolved URL may have expired or been
                     // throttled; resolve a fresh one, rotating the
                     // client like playback recovery (the same client
@@ -281,6 +312,14 @@ object OnlineDownloader {
                         offset = 0
                         total = -1
                     }
+                    // The fresh encode's length is the expected total
+                    // whenever nothing written so far pins the old
+                    // one: at byte 0 a stale total from the previous
+                    // encode used to fail the completeness check (or
+                    // pass a truncated file) after a format change.
+                    if (fresh.contentLength > 0 && (offset == 0L || total < 0)) {
+                        total = fresh.contentLength
+                    }
                     stream = fresh
                     continue
                 }
@@ -297,13 +336,17 @@ object OnlineDownloader {
                 cancelHandler.dispose()
             }
             if (done) break
-            // A full-body 200 with no known length cannot be resumed or
-            // verified; treat what arrived as the whole file.
-            if (fullBodyUnknownLength) break
+            // A full-body 200 with no known length cannot be verified
+            // on its own; treat what arrived as the whole file only
+            // when no expected total says bytes are still missing,
+            // otherwise keep fetching the rest by range.
+            if (fullBodyUnknownLength && (total < 0 || offset >= total)) break
             if (offset == startOffset) {
                 // An empty chunk only means end of file when nothing is
-                // known to be missing; otherwise retry, then fail.
-                if (offset > 0 && total < 0) break
+                // known to be missing (or a 200 just revealed the file
+                // is exactly the bytes already written); otherwise
+                // retry, then fail.
+                if (offset > 0 && (total < 0 || offset >= total)) break
                 failures++
                 if (failures > MAX_CHUNK_FAILURES) {
                     throw IllegalStateException("Stream kosong di byte $offset")

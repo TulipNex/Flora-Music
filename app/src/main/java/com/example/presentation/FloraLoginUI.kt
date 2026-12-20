@@ -71,6 +71,7 @@ private fun httpsUpgraded(uri: android.net.Uri): android.net.Uri {
 @Composable
 fun OnlineLoginScreen(
     viewModel: MusicViewModel,
+    entry: Int,
     onBack: () -> Unit,
     onDone: () -> Unit
 ) {
@@ -82,12 +83,16 @@ fun OnlineLoginScreen(
     // must not save the session and yank navigation to onDone from
     // wherever the user went after abandoning login.
     val disposedRef = remember { booleanArrayOf(false) }
-    // Survives rotation/process death: the login already started, so
-    // the recreated WebView must resume from the existing cookie jar
-    // instead of wiping it and restarting sign-in from the email
-    // step. A genuinely fresh entry still starts clean (logout and
-    // session expiry clear the jar themselves).
-    var loginStarted by rememberSaveable { mutableStateOf(false) }
+    // Which entry this screen instance started. Survives rotation/
+    // process death, so a recreated WebView for the same entry
+    // resumes from the existing cookie jar instead of wiping it and
+    // restarting sign-in from the email step. A later entry gets a
+    // new entry number from the caller and starts clean again:
+    // AnimatedContent restores rememberSaveable state when a screen
+    // is re-entered, so a plain "started" boolean stayed true after
+    // logout and the old jar was never wiped on the next login.
+    var startedEntry by rememberSaveable { mutableStateOf(-1) }
+    val resumeLogin = startedEntry == entry
     var loadError by remember { mutableStateOf<String?>(null) }
     // System back steps back inside the multi-step Google sign-in
     // (password, 2FA) instead of abandoning it to Home; only at the
@@ -222,6 +227,10 @@ fun OnlineLoginScreen(
                         private var captureStarted = false
                         private var completed = false
                         private var fallbackScheduled = false
+                        // Bounds the 8s cookie rechecks below (~2
+                        // minutes): an anonymous landing on the
+                        // music page must not poll the jar forever.
+                        private var fallbackAttempts = 0
                         // Bumped when the user navigates away from
                         // music.youtube.com mid-capture (back to the
                         // account chooser to switch accounts): the
@@ -245,8 +254,21 @@ fun OnlineLoginScreen(
                         private fun complete(cookies: String, authUser: Int) {
                             if (completed || disposedRef[0]) return
                             completed = true
-                            viewModel.saveOnlineSession(cookies, authUser)
-                            onDone()
+                            if (viewModel.saveOnlineSession(cookies, authUser)) {
+                                onDone()
+                            } else {
+                                // Saving failed (disk full): stay on
+                                // the login screen and let the retry
+                                // reload recapture from the jar,
+                                // instead of navigating away as if
+                                // login had succeeded while Settings
+                                // silently shows "not signed in".
+                                completed = false
+                                captureStarted = false
+                                loadError = "Sesi gagal disimpan di " +
+                                    "perangkat. Periksa ruang " +
+                                    "penyimpanan lalu coba lagi."
+                            }
                         }
 
                         /** Capture once the music page has actually
@@ -257,7 +279,18 @@ fun OnlineLoginScreen(
                         private fun captureSession(view: WebView?, url: String?) {
                             val host = url?.let { android.net.Uri.parse(it).host }
                             if (captureStarted || host != "music.youtube.com") return
-                            val cookies = usableCookies() ?: return
+                            val cookies = usableCookies()
+                            if (cookies == null) {
+                                // Landed on the music page before the
+                                // auth cookies were set (they can
+                                // arrive via a later redirect/XHR
+                                // without another onPageFinished):
+                                // recheck later instead of leaving
+                                // the user signed in on the page but
+                                // never captured.
+                                view?.let { scheduleFallback(it) }
+                                return
+                            }
                             captureStarted = true
                             val generation = captureGeneration
                             if (view == null) {
@@ -356,6 +389,7 @@ fun OnlineLoginScreen(
                                 captureGeneration++
                                 captureStarted = false
                                 fallbackScheduled = false
+                                fallbackAttempts = 0
                             }
                         }
 
@@ -422,17 +456,19 @@ fun OnlineLoginScreen(
                         // that URL. Give the page a chance to finish
                         // (full cookie set + SESSION_INDEX), then fall
                         // back to capturing whatever session exists.
-                        override fun doUpdateVisitedHistory(
-                            view: WebView?, url: String?, isReload: Boolean
-                        ) {
-                            super.doUpdateVisitedHistory(view, url, isReload)
-                            val host = url?.let { android.net.Uri.parse(it).host }
-                            if (host != "music.youtube.com" || captureStarted ||
-                                fallbackScheduled || view == null
+                        private fun scheduleFallback(view: WebView) {
+                            if (captureStarted || fallbackScheduled ||
+                                fallbackAttempts >= 15
                             ) return
-                            if (usableCookies() == null) return
+                            fallbackAttempts++
                             fallbackScheduled = true
                             view.postDelayed({
+                                // Reset first: if the cookies are
+                                // still not usable, captureSession
+                                // schedules the next recheck; leaving
+                                // the flag set blocked every later
+                                // fallback for this page.
+                                fallbackScheduled = false
                                 // Go through captureSession so the
                                 // SESSION_INDEX script still runs;
                                 // completing directly stored
@@ -452,8 +488,17 @@ fun OnlineLoginScreen(
                                 }
                             }, 8000)
                         }
+
+                        override fun doUpdateVisitedHistory(
+                            view: WebView?, url: String?, isReload: Boolean
+                        ) {
+                            super.doUpdateVisitedHistory(view, url, isReload)
+                            val host = url?.let { android.net.Uri.parse(it).host }
+                            if (host != "music.youtube.com" || view == null) return
+                            scheduleFallback(view)
+                        }
                     }
-                    if (loginStarted) {
+                    if (resumeLogin) {
                         // Recreated mid-login (rotation/process
                         // death): resume from the jar as it is.
                         // Wiping it here restarted sign-in from the
@@ -463,12 +508,16 @@ fun OnlineLoginScreen(
                         // from a previous account.
                         loadUrl(LOGIN_URL)
                     } else {
-                        loginStarted = true
+                        startedEntry = entry
                         // Start from a clean cookie jar: logout
                         // removes cookies asynchronously, so opening
                         // login right after logout could otherwise
                         // silently sign the old account back in and
-                        // capture its session.
+                        // capture its session. Web storage goes too:
+                        // an abandoned login's local storage otherwise
+                        // survives into the next person's sign-in
+                        // (logout/expiry already clear both).
+                        android.webkit.WebStorage.getInstance().deleteAllData()
                         CookieManager.getInstance().removeAllCookies {
                             post {
                                 if (webViewRef[0] === this@apply) {

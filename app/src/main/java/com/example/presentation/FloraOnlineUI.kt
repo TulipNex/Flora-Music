@@ -157,6 +157,10 @@ fun OnlineHomeScreen(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 82.dp)
             ) {
+                // A one-sided search failure (songs or cards) still
+                // leaves results to show; surface it above them
+                // instead of silently presenting a half-empty page.
+                error?.let { msg -> item { OnlineErrorBanner(msg) } }
                 if (cards.isNotEmpty()) {
                     item {
                         Text(
@@ -204,6 +208,11 @@ fun OnlineHomeScreen(
                             )
                         }
                     }
+                } else {
+                    // e.g. the "session ended" notice kept across the
+                    // anonymous home reload: with shelves present it
+                    // was never rendered anywhere.
+                    error?.let { msg -> item { OnlineErrorBanner(msg) } }
                 }
                 items(shelves) { shelf ->
                     Text(
@@ -222,6 +231,21 @@ fun OnlineHomeScreen(
     }
 }
 
+@Composable
+private fun OnlineErrorBanner(message: String) {
+    Text(
+        message,
+        color = TextSecondary,
+        fontSize = 13.sp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(TextSecondary.copy(alpha = 0.15f))
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    )
+}
+
 private fun openCard(viewModel: MusicViewModel, card: OnlineCard) {
     when {
         card.browseId != null -> viewModel.openOnlineCollection(card.browseId)
@@ -236,7 +260,17 @@ private fun openCard(viewModel: MusicViewModel, card: OnlineCard) {
                 Song(
                     id = com.example.online.YouTubeMusicClient.stableId(card.videoId),
                     title = card.title,
-                    artist = card.subtitle.substringBefore("•").trim().ifBlank { "Unknown" },
+                    // List-item subtitles read "Lagu • Artist • …":
+                    // the first segment is the kind, not the artist
+                    // (the radio merge only replaces "Unknown", so a
+                    // kind label would stick as the artist name).
+                    artist = card.subtitle.split("•").map { it.trim() }
+                        .firstOrNull {
+                            it.isNotBlank() &&
+                                it !in setOf("Lagu", "Song", "Video", "Single") &&
+                                !it.matches(Regex("""\d+([:.]\d+)+""")) &&
+                                !it.contains("ditonton") && !it.contains("views")
+                        } ?: "Unknown",
                     album = "",
                     path = "ytm://${card.videoId}",
                     duration = 0L,

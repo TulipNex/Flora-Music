@@ -87,6 +87,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.ui.composed
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.ripple
 import androidx.compose.material3.LocalUseFallbackRippleImplementation
 
@@ -212,6 +214,14 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
     }
 
     var currentScreen by rememberSaveable { mutableStateOf(FloraScreen.HOME) }
+    // Bumped on every explicit entry into the login screen, so it can
+    // tell a fresh entry (wipe the cookie jar) from a recreation of
+    // the same entry (rotation/process death: resume). Its own
+    // rememberSaveable "started" flag alone cannot: AnimatedContent
+    // restores that flag when the screen is entered again later, so
+    // re-entering login after logout resumed from the old jar and
+    // could silently sign the old account back in.
+    var onlineLoginEntry by rememberSaveable { mutableStateOf(0) }
     // Playlist is not saveable, so keep id+name: rotation used to drop
     // the open playlist detail back to Home (album/artist/genre
     // details already survived). createdAt is pinned so the derived
@@ -444,7 +454,10 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
                             FloraScreen.SETTINGS -> SettingsScreen(
                                 viewModel = viewModel,
                                 onBackClick = { currentScreen = FloraScreen.HOME },
-                                onNavigate = { currentScreen = it }
+                                onNavigate = {
+                                    if (it == FloraScreen.ONLINE_LOGIN) onlineLoginEntry++
+                                    currentScreen = it
+                                }
                             )
                             FloraScreen.TAB_SETTINGS -> TabSettingsScreen(
                                 viewModel = viewModel,
@@ -460,6 +473,7 @@ fun FloraMainScreen(viewModel: MusicViewModel) {
                             )
                             FloraScreen.ONLINE_LOGIN -> OnlineLoginScreen(
                                 viewModel = viewModel,
+                                entry = onlineLoginEntry,
                                 onBack = { currentScreen = FloraScreen.SETTINGS },
                                 // Back to Settings when online mode is off:
                                 // dumping the user on the local Home hides
@@ -806,7 +820,18 @@ fun MiniPlayerBar(
             ) {
                 IconButton(
                     onClick = onPlayPauseClick,
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(36.dp).then(
+                        // The buffering spinner carries no description,
+                        // so TalkBack found an unlabeled button exactly
+                        // while a song was resolving.
+                        if (isBuffering) {
+                            Modifier.semantics {
+                                contentDescription = if (isPlaying) "Jeda" else "Putar"
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
                 ) {
                     if (isBuffering) {
                         CircularProgressIndicator(

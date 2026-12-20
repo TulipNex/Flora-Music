@@ -109,8 +109,43 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.graphics.toArgb
 import kotlinx.coroutines.isActive
+// Small process-wide cache: the full player leaves composition when
+// dismissed (and the activity recreates on rotation), so reopening it
+// re-downloaded the online cover / re-read the embedded artwork every
+// time and flashed the placeholder. Keyed like the player's remember
+// keys, so a cover edit (new URI or dateModified) misses. Capped by
+// total bytes; access-order eviction drops the oldest covers first.
+private val artworkBytesCache = java.util.LinkedHashMap<String, ByteArray>(8, 0.75f, true)
+private var artworkBytesCacheSize = 0
+private const val MAX_ARTWORK_CACHE_BYTES = 24 * 1024 * 1024
+
+private fun artworkCacheKey(song: Song): String =
+    "${song.path}|${song.customCoverUri}|${song.dateModified}"
+
 /** Artwork bytes for local files and online (http cover URL) songs alike. */
 private fun loadArtworkBytes(context: android.content.Context, song: Song): ByteArray? {
+    val cacheKey = artworkCacheKey(song)
+    synchronized(artworkBytesCache) {
+        artworkBytesCache[cacheKey]?.let { return it }
+    }
+    val bytes = loadArtworkBytesUncached(context, song)
+    if (bytes != null && bytes.size <= MAX_ARTWORK_CACHE_BYTES) {
+        synchronized(artworkBytesCache) {
+            artworkBytesCache.put(cacheKey, bytes)?.let { artworkBytesCacheSize -= it.size }
+            artworkBytesCacheSize += bytes.size
+            val iterator = artworkBytesCache.entries.iterator()
+            while (artworkBytesCacheSize > MAX_ARTWORK_CACHE_BYTES && iterator.hasNext()) {
+                val eldest = iterator.next()
+                if (eldest.key == cacheKey) break
+                artworkBytesCacheSize -= eldest.value.size
+                iterator.remove()
+            }
+        }
+    }
+    return bytes
+}
+
+private fun loadArtworkBytesUncached(context: android.content.Context, song: Song): ByteArray? {
     val cover = song.customCoverUri
     if (!cover.isNullOrEmpty()) {
         try {
@@ -679,7 +714,7 @@ fun FullPlayerScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(formatDuration((sliderDragRatio?.let { (it * duration).toLong() } ?: playbackPosition).let { if (duration > 0) it.coerceAtMost(duration) else it }), color = TextSecondary, fontSize = 11.sp)
-                            Text(formatDuration(duration), color = TextSecondary, fontSize = 11.sp)
+                            Text(if (duration > 0) formatDuration(duration) else "--:--", color = TextSecondary, fontSize = 11.sp)
                         }
 
                         Spacer(modifier = Modifier.height(12.dp))
@@ -1094,7 +1129,7 @@ fun FullPlayerScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(formatDuration((sliderDragRatio?.let { (it * duration).toLong() } ?: playbackPosition).let { if (duration > 0) it.coerceAtMost(duration) else it }), color = TextSecondary, fontSize = 12.sp)
-                        Text(formatDuration(duration), color = TextSecondary, fontSize = 12.sp)
+                        Text(if (duration > 0) formatDuration(duration) else "--:--", color = TextSecondary, fontSize = 12.sp)
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -2721,6 +2756,22 @@ fun QueueDialog(
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = if (currentIdx in queue.indices) currentIdx else 0
     )
+
+    // Playback keeps running under the dialog: when auto-next moves
+    // past the visible window, follow it instead of leaving the
+    // highlight off-screen — but only if the previous song was in
+    // view, so browsing elsewhere in the queue is not yanked back.
+    var lastCurrentIdx by remember { mutableStateOf(currentIdx) }
+    LaunchedEffect(currentIdx) {
+        val visible = listState.layoutInfo.visibleItemsInfo
+        if (currentIdx in queue.indices &&
+            visible.none { it.index == currentIdx } &&
+            (visible.isEmpty() || visible.any { it.index == lastCurrentIdx })
+        ) {
+            listState.animateScrollToItem(currentIdx)
+        }
+        lastCurrentIdx = currentIdx
+    }
 
     Dialog(onDismissRequest = onDismiss) {
         Card(
