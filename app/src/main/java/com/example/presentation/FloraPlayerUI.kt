@@ -2991,7 +2991,7 @@ fun FloraWordLevelLyrics(
                             }
                         }
 
-                        translate(left = alignShift + lineCurrentPushes[lineIdx] + charBounds.left, top = charBounds.top + waveOffset - kotlin.math.sin(charLp * kotlin.math.PI.toFloat()) * 2.dp.toPx())
+                        translate(left = alignShift + lineCurrentPushes[lineIdx] + charBounds.left, top = charBounds.top + waveOffset - kotlin.math.sin(charLp * kotlin.math.PI.toFloat()) * with(density) { 2.dp.toPx() })
                         if (wordIdx != -1) {
                             scale(
                                 charScaleX,
