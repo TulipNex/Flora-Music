@@ -58,10 +58,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.domain.model.Song
 
-private val EaseCss = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
-private val EaseInOut = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)
-private val EaseOut = CubicBezierEasing(0f, 0f, 0.58f, 1f)
-private val ScrollEase = CubicBezierEasing(0.86f, 0f, 0.2f, 1f)
 import com.example.lyrics.LyricLine
 import com.example.lyrics.LyricState
 import com.example.lyrics.LyricsParser
@@ -110,6 +106,11 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.graphics.toArgb
 import kotlinx.coroutines.isActive
+
+private val EaseCss = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
+private val EaseInOut = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)
+private val EaseOut = CubicBezierEasing(0f, 0f, 0.58f, 1f)
+private val ScrollEase = CubicBezierEasing(0.86f, 0f, 0.2f, 1f)
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FullPlayerScreen(
