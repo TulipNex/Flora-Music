@@ -61,6 +61,7 @@ import com.example.domain.model.Song
 import com.example.lyrics.LyricLine
 import com.example.lyrics.LyricState
 import com.example.lyrics.LyricsParser
+import com.example.lyrics.insertInstrumentalLines
 import com.example.ui.theme.*
 import com.example.utils.MusicScanner
 import android.content.res.Configuration
@@ -101,6 +102,9 @@ import androidx.compose.ui.text.drawText
 import android.graphics.BlurMaskFilter
 import java.text.BreakIterator
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asAndroidPath
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.foundation.Canvas
@@ -110,6 +114,7 @@ import kotlinx.coroutines.isActive
 private val EaseCss = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
 private val EaseInOut = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)
 private val EaseOut = CubicBezierEasing(0f, 0f, 0.58f, 1f)
+private val EaseIn = CubicBezierEasing(0.42f, 0f, 1f, 1f)
 private val ScrollEase = CubicBezierEasing(0.86f, 0f, 0.2f, 1f)
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1106,6 +1111,193 @@ fun FullPlayerScreen(
     }
 }
 
+// Tepi atas gelombang pengisi not instrumental (koordinat viewBox 24, seperti
+// ytm-rs): kurva dasar y=3 dari empat segmen kuadratik yang kontrolnya
+// berayun tinggi<->rendah (m: 0 tinggi, 1 rendah), lalu diratakan menuju
+// y=4 oleh flatten.
+private fun instrumentalWaveY(x: Float, m: Float, flatten: Float): Float {
+    // Segmen: (awal x, kontrol x, akhir x, kontrol y saat tinggi)
+    val segs = arrayOf(
+        floatArrayOf(-4f, 1f, 5f, 2f),
+        floatArrayOf(5f, 10f, 14f, 4f),
+        floatArrayOf(14f, 18f, 22f, 2f),
+        floatArrayOf(22f, 26f, 30f, 4f)
+    )
+    val (a, c, b, high) = segs.firstOrNull { x <= it[2] } ?: segs[3]
+    // x(t) = (1-t)^2 a + 2(1-t)t c + t^2 b; selesaikan t di [0, 1].
+    val qa = a - 2f * c + b
+    val qb = 2f * (c - a)
+    val qc = a - x
+    val t = if (kotlin.math.abs(qa) < 1e-6f) {
+        -qc / qb
+    } else {
+        val disc = kotlin.math.sqrt(maxOf(0f, qb * qb - 4f * qa * qc))
+        val t1 = (-qb + disc) / (2f * qa)
+        val t2 = (-qb - disc) / (2f * qa)
+        if (t1 in 0f..1f) t1 else t2
+    }.coerceIn(0f, 1f)
+    val cy = high + (6f - 2f * high) * m
+    val y = (1f - t) * (1f - t) * 3f + 2f * (1f - t) * t * cy + t * t * 3f
+    return 4f - (4f - y) * flatten
+}
+
+// Ikon not musik (viewBox 24) sebagai path, digambar ulang dari koordinatnya.
+private fun instrumentalNotePath(): Path = Path().apply {
+    moveTo(10f, 21f)
+    quadraticBezierTo(8.35f, 21f, 7.175f, 19.825f)
+    quadraticBezierTo(6f, 18.65f, 6f, 17f)
+    quadraticBezierTo(6f, 15.35f, 7.175f, 14.175f)
+    quadraticBezierTo(8.35f, 13f, 10f, 13f)
+    quadraticBezierTo(10.575f, 13f, 11.063f, 13.138f)
+    quadraticBezierTo(11.551f, 13.276f, 12f, 13.55f)
+    lineTo(12f, 4f)
+    quadraticBezierTo(12f, 3.575f, 12.288f, 3.288f)
+    quadraticBezierTo(12.576f, 3f, 13f, 3f)
+    lineTo(17f, 3f)
+    quadraticBezierTo(17.425f, 3f, 17.713f, 3.288f)
+    quadraticBezierTo(18f, 3.576f, 18f, 4f)
+    lineTo(18f, 6f)
+    quadraticBezierTo(18f, 6.425f, 17.713f, 6.713f)
+    quadraticBezierTo(17.426f, 7f, 17f, 7f)
+    lineTo(14f, 7f)
+    lineTo(14f, 17f)
+    quadraticBezierTo(14f, 18.65f, 12.825f, 19.825f)
+    quadraticBezierTo(11.65f, 21f, 10f, 21f)
+    close()
+}
+
+/**
+ * Jeda instrumental ala ytm-rs (preset Instrumental::Note): not 1 em tinggi
+ * dan 4/3 em lebar (em = ukuran font lirik), dasar putih alpha 0.3, terisi
+ * warna aktif dari bawah selama jeda. Tepi isian adalah gelombang yang naik
+ * linear (translateY 78% -> -4% viewBox), merata (scaleY 1.2 -> 0, ease-in)
+ * dan berayun tinggi<->rendah tiap 1.25 detik (ease-in-out). Isian masuk
+ * dalam 150 ms sejak jeda mulai dan memudar keluar 0.5 detik setelahnya,
+ * dengan glow blur 5 satuan viewBox pada alpha 0.6 di bawah isian.
+ * Peredupan jarak (ladder alpha/blur/scale) diterapkan pemanggil, sama
+ * seperti baris teks.
+ */
+@Composable
+fun InstrumentalLyricItem(
+    line: LyricLine,
+    isActive: Boolean,
+    playbackPosition: Long,
+    isPlaying: Boolean,
+    fontSize: androidx.compose.ui.unit.TextUnit,
+    lineHeight: androidx.compose.ui.unit.TextUnit,
+    activeColor: Color,
+    lyricsAlignment: String
+) {
+    // Posisi halus antar laporan controller (~200 ms), pola yang sama dengan
+    // animasi per kata, agar gelombang tidak melompat.
+    var smoothPosition by remember { mutableLongStateOf(playbackPosition) }
+    val latestPlaybackPosition by rememberUpdatedState(playbackPosition)
+    LaunchedEffect(isActive, isPlaying) {
+        if (isActive && isPlaying) {
+            var anchorPos = latestPlaybackPosition
+            var anchorTime = System.currentTimeMillis()
+            while (isActive) {
+                withFrameMillis {
+                    val now = System.currentTimeMillis()
+                    val reported = latestPlaybackPosition
+                    if (reported != anchorPos) {
+                        anchorPos = reported
+                        anchorTime = now
+                    }
+                    val extrapolated = anchorPos + (now - anchorTime)
+                    smoothPosition = if (kotlin.math.abs(extrapolated - smoothPosition) > 350L) {
+                        extrapolated
+                    } else {
+                        maxOf(smoothPosition, extrapolated)
+                    }
+                }
+            }
+        }
+    }
+    LaunchedEffect(isActive, playbackPosition, isPlaying) {
+        if (!isActive || !isPlaying) {
+            smoothPosition = playbackPosition
+        }
+    }
+
+    val startMs = line.timestampMs
+    val durationMs = maxOf(1L, line.endMs - startMs)
+    val elapsedMs = smoothPosition - startMs
+    // Kemajuan isian, dikuantisasi 1/128 seperti ytm-rs.
+    val progress = ((elapsedMs.toFloat() / durationMs).coerceIn(0f, 1f) * 128f)
+        .let { kotlin.math.round(it) / 128f }
+    val entryAlpha = if (isActive && elapsedMs >= 0L) {
+        EaseCss.transform((elapsedMs / 150f).coerceIn(0f, 1f))
+    } else {
+        0f
+    }
+    val fillAlpha by animateFloatAsState(
+        targetValue = entryAlpha,
+        animationSpec = if (isActive) snap() else tween(durationMillis = 500, easing = EaseCss),
+        label = "instrumental_fill_alpha"
+    )
+
+    val notePath = remember { instrumentalNotePath() }
+    val emDp = fontSize.value * LocalDensity.current.fontScale
+    Canvas(
+        modifier = Modifier
+            .size(width = (emDp * 4f / 3f).dp, height = lineHeight.value.dp)
+            // Not rata tepi: kotak 4/3 em digeser 1/6 em keluar, seperti
+            // ytm-rs menariknya 1/3 em ke arah tepi.
+            .offset(
+                x = when (lyricsAlignment) {
+                    "LEFT" -> (-emDp / 6f).dp
+                    "RIGHT" -> (emDp / 6f).dp
+                    else -> 0.dp
+                }
+            )
+    ) {
+        val em = fontSize.toPx() // DrawScope adalah Density
+        val unit = em / 24f
+        withTransform({
+            translate(left = (size.width - em) / 2f, top = (size.height - em) / 2f)
+            scale(scaleX = unit, scaleY = unit, pivot = Offset.Zero)
+        }) {
+            // Dasar not: putih alpha 0.3 (dim_alpha ytm-rs), di atasnya
+            // ladder alpha pemanggil.
+            drawPath(notePath, Color.White.copy(alpha = 0.3f))
+            if (fillAlpha > 0f) {
+                val travel = (0.78f + (-0.04f - 0.78f) * progress) * 24f
+                val flatten = 1.2f + (0f - 1.2f) * EaseIn.transform(progress)
+                val phase = (maxOf(0L, elapsedMs) % 1250L) / 1250f
+                val morphRaw = EaseInOut.transform(
+                    if (phase < 0.5f) phase * 2f else (1f - phase) * 2f
+                )
+                val morph = kotlin.math.round(morphRaw * 8f) / 8f
+                val waveClip = Path().apply {
+                    var x = 0f
+                    moveTo(0f, minOf(instrumentalWaveY(0f, morph, flatten), 3.9f) + travel)
+                    while (x < 24f) {
+                        x = minOf(24f, x + 0.75f)
+                        lineTo(x, minOf(instrumentalWaveY(x, morph, flatten), 3.9f) + travel)
+                    }
+                    lineTo(24f, 24f)
+                    lineTo(0f, 24f)
+                    close()
+                }
+                clipPath(waveClip) {
+                    // Glow: salinan isian yang diblur (sigma 5 viewBox) pada
+                    // alpha 0.6, di bawah isian tajam.
+                    drawIntoCanvas { canvas ->
+                        val paint = android.graphics.Paint().apply {
+                            isAntiAlias = true
+                            color = activeColor.copy(alpha = 0.6f * fillAlpha).toArgb()
+                            maskFilter = BlurMaskFilter(5f, BlurMaskFilter.Blur.NORMAL)
+                        }
+                        canvas.nativeCanvas.drawPath(notePath.asAndroidPath(), paint)
+                    }
+                    drawPath(notePath, activeColor.copy(alpha = fillAlpha))
+                }
+            }
+        }
+    }
+}
+
 // Dedicated isolated item composable to prevent unnecessary recompositions of inactive lines
 @Composable
 fun FullScreenLyricItem(
@@ -1185,7 +1377,18 @@ fun FullScreenLyricItem(
             else -> Alignment.Center
         }
     ) {
-        if (isActive && line.words.isNotEmpty()) {
+        if (line.isInstrumental) {
+            InstrumentalLyricItem(
+                line = line,
+                isActive = isActive,
+                playbackPosition = playbackPosition,
+                isPlaying = isPlaying,
+                fontSize = fontSize,
+                lineHeight = lineHeight,
+                activeColor = activeColor,
+                lyricsAlignment = lyricsAlignment
+            )
+        } else if (isActive && line.words.isNotEmpty()) {
             FloraWordLevelLyrics(
                 mainText = displayText,
                 words = line.words,
@@ -1374,7 +1577,9 @@ fun FullScreenLyricsView(
                 }
             }
             is LyricState.Synced -> {
-                val lines = state.lines
+                val lines = remember(state.lines, song.duration) {
+                    insertInstrumentalLines(state.lines, song.duration)
+                }
                 // ytm-rs: jam dimajukan 150 ms (per kata) / 115 ms (per baris),
                 // scroll mendahului 0.5 detik dari jam itu.
                 val timingOffsetMs = remember(lines) {
@@ -1731,7 +1936,9 @@ fun SynchronizedLyricsLayout(
             }
         }
         is LyricState.Synced -> {
-            val lines = state.lines
+            val lines = remember(state.lines, song.duration) {
+                insertInstrumentalLines(state.lines, song.duration)
+            }
             val activeIndex = remember(lines, currentPositionMs) {
                 LyricsParser.getActiveLineIndex(lines, currentPositionMs)
             }
