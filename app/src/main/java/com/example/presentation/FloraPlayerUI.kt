@@ -57,6 +57,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.domain.model.Song
+
+private val EaseCss = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
+private val EaseInOut = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)
+private val EaseOut = CubicBezierEasing(0f, 0f, 0.58f, 1f)
+private val ScrollEase = CubicBezierEasing(0.86f, 0f, 0.2f, 1f)
 import com.example.lyrics.LyricLine
 import com.example.lyrics.LyricState
 import com.example.lyrics.LyricsParser
@@ -1403,7 +1408,7 @@ fun FullScreenLyricsView(
                 val configuration = LocalConfiguration.current
                 val screenHeight = configuration.screenHeightDp.dp
                 val isLandscape = configuration.screenWidthDp > configuration.screenHeightDp
-                val verticalPadding = screenHeight * 0.40f
+                val verticalPadding = screenHeight * 0.48f
                 var lastLandscape by remember { mutableStateOf(isLandscape) }
                 // Scroll stagger ytm-rs: list lompat ke posisi baru, tiap baris ease
                 // dari posisi lamanya dengan durasi menurut jarak dari baris aktif.
@@ -1416,13 +1421,28 @@ fun FullScreenLyricsView(
                     }
                 }
 
-                // ytm-rs: scroll manual menghentikan auto-scroll, lanjut lagi setelah 25 detik
+                // Scroll manual: auto-scroll lanjut lagi setelah 5 detik tanpa aksi
+                // DAN baris aktif sudah berpindah; bila 5 detik lewat tapi baris belum
+                // berpindah, tunggu sampai berpindah dulu.
+                var manualScrollLine by remember { mutableIntStateOf(-1) }
+                var manualIdleReady by remember { mutableStateOf(false) }
                 LaunchedEffect(isDragged) {
                     if (isDragged) {
                         userScrolledManually = true
+                        manualIdleReady = false
+                        manualScrollLine = activeIndexClean
                     } else if (userScrolledManually) {
-                        delay(25000)
+                        delay(5000)
+                        manualIdleReady = true
+                    }
+                }
+                LaunchedEffect(activeIndexClean, manualIdleReady, userScrolledManually) {
+                    if (userScrolledManually && manualIdleReady &&
+                        manualScrollLine != -1 && activeIndexClean != manualScrollLine
+                    ) {
                         userScrolledManually = false
+                        manualIdleReady = false
+                        manualScrollLine = -1
                     }
                 }
 
@@ -1453,8 +1473,7 @@ fun FullScreenLyricsView(
                             val targetY = when (lyricsActivePosition) {
                                 "TOP" -> viewportStart + with(density) { 80.dp.roundToPx() }
                                 "BOTTOM" -> viewportEnd - itemInfo.size - with(density) { 160.dp.roundToPx() }
-                                // anchor ytm-rs 0.37: tengah baris aktif di 37% viewport
-                                else -> viewportStart + (viewportHeight * 0.37f).toInt() - itemInfo.size / 2
+                                else -> viewportStart + (viewportHeight - itemInfo.size) / 2
                             }
                             val delta = itemInfo.offset - targetY
                             if (kotlin.math.abs(delta) > 2) {
@@ -1506,7 +1525,7 @@ fun FullScreenLyricsView(
                                     750.0 + kotlin.math.ln(i + 2.0) * 80.0 + (i + 1.0) * 20.0
                                 }
                                 val p = ((scrollFrameMs - startMs) / durMs).coerceIn(0.0, 1.0).toFloat()
-                                dy += deltaPx * (1f - CubicBezierEasing(0.86f, 0f, 0.2f, 1f).transform(p))
+                                dy += deltaPx * (1f - ScrollEase.transform(p))
                             }
                             dy
                         }
@@ -2617,20 +2636,29 @@ fun FloraWordLevelLyrics(
     
     
     var smoothPosition by remember { mutableLongStateOf(playbackPosition) }
-    
+    val latestPlaybackPosition by rememberUpdatedState(playbackPosition)
+
     LaunchedEffect(isActiveLine, isPlaying) {
         if (isActiveLine && isPlaying) {
-            var lastUpdateTime = System.currentTimeMillis()
-            var lastPos = playbackPosition
+            var anchorPos = latestPlaybackPosition
+            var anchorTime = System.currentTimeMillis()
             while (isActive) {
                 withFrameMillis {
                     val now = System.currentTimeMillis()
-                    if (playbackPosition != lastPos) {
-                        lastPos = playbackPosition
-                        lastUpdateTime = now
+                    val reported = latestPlaybackPosition
+                    if (reported != anchorPos) {
+                        // Posisi laporan baru (tiap ~200 ms dari controller):
+                        // jadikan jangkar baru supaya tidak drift/terlambat.
+                        anchorPos = reported
+                        anchorTime = now
                     }
-                    val elapsed = now - lastUpdateTime
-                    smoothPosition = lastPos + elapsed
+                    val extrapolated = anchorPos + (now - anchorTime)
+                    // Monotonik saat jalan normal; snap bila seek/lompat jauh.
+                    smoothPosition = if (kotlin.math.abs(extrapolated - smoothPosition) > 350L) {
+                        extrapolated
+                    } else {
+                        maxOf(smoothPosition, extrapolated)
+                    }
                 }
             }
         }
@@ -3048,11 +3076,11 @@ fun FloraWordLevelLyrics(
                             val pc = pFloat.coerceAtMost(1f)
                             val peak = if (durMs > 1500.0) 1.11f else 1f
                             if (pc < 0.4f) {
-                                val k = CubicBezierEasing(0.42f, 0f, 0.58f, 1f).transform(pc / 0.4f)
+                                val k = EaseInOut.transform(pc / 0.4f)
                                 liftEm = 0.05f * k
                                 letterScale = 1f + (peak - 1f) * k
                             } else {
-                                val k = CubicBezierEasing(0f, 0f, 0.58f, 1f).transform((pc - 0.4f) / 0.6f)
+                                val k = EaseOut.transform((pc - 0.4f) / 0.6f)
                                 liftEm = 0.05f + (0.02f - 0.05f) * k
                                 letterScale = peak + (1f - peak) * k
                             }
@@ -3061,13 +3089,13 @@ fun FloraWordLevelLyrics(
                         val groupStart = groupWord?.groupStartMs ?: wordItem.startTimeMs
                         val eGroup = (smoothPosition - groupStart).toDouble()
                         if (eGroup >= 0.0 && eGroup < 1000.0) {
-                            val pw = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f).transform((eGroup / 1000.0).toFloat())
+                            val pw = EaseCss.transform((eGroup / 1000.0).toFloat())
                             if (pw < 0.125f) {
                                 val k = pw / 0.125f
                                 wobbleTxEm = 0.05f * k
                                 wobbleSx = 1f + 0.025f * k
                             } else if (pw < 0.75f) {
-                                val k = CubicBezierEasing(0.42f, 0f, 0.58f, 1f).transform((pw - 0.125f) / 0.625f)
+                                val k = EaseInOut.transform((pw - 0.125f) / 0.625f)
                                 wobbleTxEm = 0.05f * (1f - k)
                                 wobbleSx = 1.025f - 0.025f * k
                             }
@@ -3096,7 +3124,7 @@ fun FloraWordLevelLyrics(
                             val eMs = (smoothPosition - wordItem.startTimeMs).toFloat()
                             if (eMs >= 0f && eMs < glowWindow && charLp > 0.001f) {
                                 val glowRadius = with(density) { 12.8.dp.toPx() } *
-                                    (1f - CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f).transform(eMs / glowWindow))
+                                    (1f - EaseCss.transform(eMs / glowWindow))
                                 if (glowRadius > 0.5f) {
                                     try {
                                         drawIntoCanvas { canvas ->
