@@ -62,6 +62,7 @@ import com.example.lyrics.LyricLine
 import com.example.lyrics.LyricState
 import com.example.lyrics.LyricsParser
 import com.example.lyrics.insertInstrumentalLines
+import com.example.lyrics.lineSyncedWords
 import com.example.ui.theme.*
 import com.example.utils.MusicScanner
 import android.content.res.Configuration
@@ -1354,6 +1355,13 @@ fun FullScreenLyricItem(
         }
     }
 
+    // Baris tanpa timing kata (LRC per baris) memakai kata sintetis
+    // ytm-rs: menyala bergantian tiap 50 ms, bukan serentak.
+    val effectiveWords = remember(line, displayText) {
+        if (line.words.isNotEmpty()) line.words
+        else lineSyncedWords(displayText, line.timestampMs)
+    }
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1388,10 +1396,10 @@ fun FullScreenLyricItem(
                 activeColor = activeColor,
                 lyricsAlignment = lyricsAlignment
             )
-        } else if (isActive && line.words.isNotEmpty()) {
+        } else if (isActive && effectiveWords.isNotEmpty()) {
             FloraWordLevelLyrics(
                 mainText = displayText,
-                words = line.words,
+                words = effectiveWords,
                 isActiveLine = true,
                 playbackPosition = playbackPosition,
                 isPlaying = isPlaying,
@@ -3250,8 +3258,6 @@ fun FloraWordLevelLyrics(
                     
                     // === Animasi per kata persis ytm-rs/Better Lyrics (default) ===
                     val emPx = with(density) { lyricStyle.fontSize.toPx() }
-                    var liftEm = 0f
-                    var letterScale = 1f
                     var wobbleTxEm = 0f
                     var wobbleSx = 1f
                     var rampStart = -0.2f
@@ -3263,36 +3269,6 @@ fun FloraWordLevelLyrics(
                         val pSwipe = ((eMs + 0.1 * durMs) / (1.6 * durMs)).coerceIn(0.0, 1.0).toFloat()
                         rampStart = -0.2f + 1.6f * pSwipe
                         rampEnd = -0.1f + 1.6f * pSwipe
-                        // Letter wave: planLetterWave, crest 0.05em settle 0.02em, 0.9 dtk
-                        val n = wordLenMap[i].coerceAtLeast(1)
-                        val idx = charInWordMap[i]
-                        val sd = durMs * 1.6
-                        val lead = durMs * 0.1
-                        val rise = 360.0
-                        val begin = (sd * (idx.toDouble() / n + 0.1) / 1.6).coerceIn(0.0, sd)
-                        val finish = (sd * ((idx + 1).toDouble() / n + 0.2) / 1.6).coerceIn(0.0, sd)
-                        val durL = maxOf(finish - begin, 1.0)
-                        val touched = begin - lead
-                        val litAt = touched + durL
-                        val (delayMs, waveDurMs) = if (litAt - rise > touched) {
-                            touched to (litAt - touched) / 0.4
-                        } else {
-                            (litAt - rise) to 900.0
-                        }
-                        val pFloat = ((eMs - delayMs) / waveDurMs).toFloat()
-                        if (pFloat >= 0f) {
-                            val pc = pFloat.coerceAtMost(1f)
-                            val peak = if (durMs > 1500.0) 1.11f else 1f
-                            if (pc < 0.4f) {
-                                val k = EaseInOut.transform(pc / 0.4f)
-                                liftEm = 0.05f * k
-                                letterScale = 1f + (peak - 1f) * k
-                            } else {
-                                val k = EaseOut.transform((pc - 0.4f) / 0.6f)
-                                liftEm = 0.05f + (0.02f - 0.05f) * k
-                                letterScale = peak + (1f - peak) * k
-                            }
-                        }
                         // Wobble grup: pop menyamping 0.05em, scaleX 1.025, 1 detik
                         val groupStart = groupWord?.groupStartMs ?: wordItem.startTimeMs
                         val eGroup = (smoothPosition - groupStart).toDouble()
@@ -3309,13 +3285,13 @@ fun FloraWordLevelLyrics(
                             }
                         }
                     }
-                    val charScaleX = letterScale * wobbleSx
-                    val charScaleY = letterScale
+                    val charScaleX = wobbleSx
+                    val charScaleY = 1f
 
                     withTransform({
                         translate(
                             left = alignShift + lineCurrentPushes[lineIdx] + charBounds.left + wobbleTxEm * emPx,
-                            top = charBounds.top - liftEm * emPx
+                            top = charBounds.top
                         )
                         if (wordIdx != -1) {
                             scale(

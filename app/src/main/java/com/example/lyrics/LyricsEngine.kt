@@ -34,6 +34,24 @@ sealed class LyricState {
 /** Jeda lebih lama dari ini (ms) menjadi baris instrumental, seperti ytm-rs. */
 const val INSTRUMENTAL_GAP_MS = 5000L
 
+/** Jarak menyala antar kata pada lirik per baris, seperti ytm-rs `LINE_SYNC_DELAY`. */
+const val LINE_SYNC_WORD_DELAY_MS = 50L
+
+/** Lama fade tiap kata pada lirik per baris, seperti preset ytm-rs (0,33 detik). */
+const val LINE_SYNC_WORD_FADE_MS = 330L
+
+/**
+ * Kata-kata sintetis untuk baris tanpa timing kata (LRC per baris), mengikuti
+ * ytm-rs `line_synced_parts`: tiap kata menyala [LINE_SYNC_WORD_DELAY_MS]
+ * sesudah kata sebelumnya, mulai di timestamp baris. Hanya untuk tampilan;
+ * lirik tersimpan tidak diubah.
+ */
+fun lineSyncedWords(text: String, startMs: Long): List<LyricWord> =
+    Regex("\\S+").findAll(text).mapIndexed { index, match ->
+        val start = startMs + index * LINE_SYNC_WORD_DELAY_MS
+        LyricWord(text = match.value, startTimeMs = start, endTimeMs = start + LINE_SYNC_WORD_FADE_MS)
+    }.toList()
+
 /**
  * Sisipkan baris instrumental pada jeda > [INSTRUMENTAL_GAP_MS] sebelum baris
  * pertama, di antara baris, dan sesudah baris terakhir (mengikuti ytm-rs
