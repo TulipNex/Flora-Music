@@ -3148,7 +3148,7 @@ fun FloraWordLevelLyrics(
                         ((wProg - cInW / wLen) * wLen).coerceIn(0.0, 1.0).toFloat()
                     } else 0f
 
-                    val shouldGlow = wordItem != null && charLp > 0.001f
+                    val groupWord = if (wordIdx != -1) hyphenGroupData[wordIdx] else null
 
                     
                     // === Animasi per kata persis ytm-rs/Better Lyrics (default) ===
