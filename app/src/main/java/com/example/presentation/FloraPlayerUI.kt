@@ -1375,7 +1375,7 @@ fun FullScreenLyricItem(
                     else -> androidx.compose.ui.graphics.TransformOrigin(0.5f, 0.5f)
                 }
             }
-            .blur(radius = animatedBlur.dp)
+            .then(if (animatedBlur > 0.05f) Modifier.blur(radius = animatedBlur.dp) else Modifier)
             .clip(RoundedCornerShape(8.dp))
             .clickable { onSeekTo(line.timestampMs) }
             .padding(vertical = 4.dp),
@@ -1747,7 +1747,7 @@ fun FullScreenLyricsView(
                         FullScreenLyricItem(
                             line = line,
                             isActive = isAudioActive,
-                            playbackPosition = effectivePosition,
+                            playbackPosition = if (isAudioActive) effectivePosition else 0L,
                             isPlaying = isPlaying,
                             customFontFamily = customFontFamily,
                             fontSize = itemFontSize,
@@ -2048,7 +2048,7 @@ fun SynchronizedLyricsLayout(
                         FullScreenLyricItem(
                             line = line,
                             isActive = isAudioActive,
-                            playbackPosition = currentPositionMs,
+                            playbackPosition = if (isAudioActive) currentPositionMs else 0L,
                             isPlaying = isPlaying,
                             customFontFamily = customFontFamily,
                             fontSize = itemFontSize,
@@ -3115,75 +3115,8 @@ fun FloraWordLevelLyrics(
                     Triple(sungFactor, word, isWordSung)
                 }
 
-                val wordWobbles = FloatArray(words.size)
-                words.forEachIndexed { wordIdx, word ->
-                    val startMs = (word.startTimeMs).toLong()
-                    val timeSinceStart = (smoothPosition - startMs).toFloat()
-                    val wobble = if (timeSinceStart in 0f..750f) {
-                        if (timeSinceStart < 125f) timeSinceStart / 125f
-                        else (1f - (timeSinceStart - 125f) / 625f).coerceAtLeast(0f)
-                    } else 0f
-                    wordWobbles[wordIdx] = wobble
-                }
-
                 val lineCurrentPushes = FloatArray(layoutResult.lineCount)
                 val lineTotalPushes = FloatArray(layoutResult.lineCount)
-                
-                // Pre-calculate total pushes per line to handle alignment correctly.
-                // Iterate over cluster indices so each visual glyph unit is one slot.
-                for (i in 0 until clusterCount) {
-                    val charOffset = clusterCharOffsets[i]
-                    if (charOffset !in 0 until layoutResult.layoutInput.text.length) continue
-                    val lineIdx = layoutResult.getLineForOffset(charOffset).coerceIn(0, (layoutResult.lineCount - 1).coerceAtLeast(0))
-                    val wordIdx = wordIdxMap[i]
-                    val originalWordIdx = if (wordIdx != -1) effectiveToOriginalIdx[wordIdx] else -1
-                    
-                    val (sungFactor, wordItem, isWordSung) = if (wordIdx != -1) wordFactors[wordIdx] else Triple(0f, null, false)
-                    val wobble = if (originalWordIdx != -1) wordWobbles[originalWordIdx] else 0f
-                    
-                    var crescendoDeltaX = 0f
-                    val groupWord = if (wordIdx != -1) hyphenGroupData[wordIdx] else null
-                    if (groupWord != null) {
-                        val p = sungFactor
-                        val timeSinceEnd = (smoothPosition - groupWord.groupEndMs).toFloat()
-                        val exitDuration = 600f
-                        val pOut = (timeSinceEnd / exitDuration).coerceIn(0f, 1f)
-                        val peakScale = 0.06f
-                        val decay = 2.5f
-                        val freq = 10.0f
-                        val baseScalePerSegment = 0.012f
-                        if (pOut > 0f) {
-                            val baseAtEnd = groupWord.pos * baseScalePerSegment
-                            val totalAtEnd = baseAtEnd + peakScale
-                            crescendoDeltaX = totalAtEnd * kotlin.math.exp(-decay * pOut) * kotlin.math.cos(freq * pOut * kotlin.math.PI.toFloat()) * (1f - pOut)
-                        } else if (groupWord.isLast) {
-                            val base = groupWord.pos * baseScalePerSegment
-                            val springPart = peakScale * (1f - kotlin.math.exp(-decay * p) * kotlin.math.cos(freq * p * kotlin.math.PI.toFloat()) * (1f - p))
-                            crescendoDeltaX = base + springPart
-                        } else {
-                            val boost = if (p > 0f) 0.02f * (1f - p) else 0f
-                            crescendoDeltaX = (groupWord.pos * baseScalePerSegment) + boost
-                        }
-                    }
-
-                    val charLp = if (wordItem != null) {
-                        val sMs = wordItem.startTimeMs
-                        val dur = (wordItem.endTimeMs - wordItem.startTimeMs).toDouble().coerceAtLeast(100.0)
-                        // Swipe ytm-rs: gradien -0.2..1.5 selama 1.6x durasi kata, mulai 10% lebih awal
-                        val wProg = -0.2 + 1.7 * ((smoothPosition.toDouble() - sMs + 0.1 * dur) / (1.6 * dur))
-                        val cInW = charInWordMap[i].toDouble()
-                        val wLen = wordLenMap[i].toDouble()
-                        ((wProg - cInW / wLen) * wLen).coerceIn(0.0, 1.0).toFloat()
-                    } else 0f
-
-                    val nudgeScale = if (wordItem != null && !isWordSung && sungFactor > 0f) {
-                        0.038f * kotlin.math.sin(charLp * kotlin.math.PI.toFloat()) * kotlin.math.exp(-3f * charLp)
-                    } else 0f
-
-                    val charScaleX = 1f
-                    val charBounds = layoutResult.getBoundingBox(charOffset)
-                    lineTotalPushes[lineIdx] += charBounds.width * (charScaleX - 1f)
-                }
 
                 glowPaint.textSize = with(density) { lyricStyle.fontSize.toPx() }
 
@@ -3204,9 +3137,6 @@ fun FloraWordLevelLyrics(
                     }
                     
                     val (sungFactor, wordItem, isWordSung) = if (wordIdx != -1) wordFactors[wordIdx] else Triple(0f, null, false)
-                    val wobble = if (originalWordIdx != -1) wordWobbles[originalWordIdx] else 0f
-                    val wobbleX = wobble * 0.025f
-                    val wobbleY = wobble * 0.015f
                     
                     val charLp = if (wordItem != null) {
                         val sMs = wordItem.startTimeMs
@@ -3220,41 +3150,6 @@ fun FloraWordLevelLyrics(
 
                     val shouldGlow = wordItem != null && charLp > 0.001f
 
-                    var crescendoDeltaX = 0f
-                    var crescendoDeltaY = 0f
-                    val groupWord = if (wordIdx != -1) hyphenGroupData[wordIdx] else null
-                    if (groupWord != null) {
-                        val p = sungFactor
-                        val timeSinceEnd = (smoothPosition - groupWord.groupEndMs).toFloat()
-                        val exitDuration = 600f
-                        val pOut = (timeSinceEnd / exitDuration).coerceIn(0f, 1f)
-                        val peakScale = 0.06f
-                        val decay = 3.5f
-                        val freq = 5.0f
-                        val baseScalePerSegment = 0.012f
-                        if (pOut > 0f) {
-                            val baseAtEnd = groupWord.pos * baseScalePerSegment
-                            val totalAtEnd = baseAtEnd + peakScale
-                            val springOut = totalAtEnd * kotlin.math.exp(-decay * pOut) * kotlin.math.cos(freq * pOut * kotlin.math.PI.toFloat()) * (1f - pOut)
-                            crescendoDeltaX = springOut
-                            crescendoDeltaY = springOut
-                        } else if (groupWord.isLast) {
-                            val base = groupWord.pos * baseScalePerSegment
-                            val springPart = peakScale * (1f - kotlin.math.exp(-decay * p) * kotlin.math.cos(freq * p * kotlin.math.PI.toFloat()) * (1f - p))
-                            crescendoDeltaX = base + springPart
-                            crescendoDeltaY = base + springPart
-                        } else {
-                            val boost = if (p > 0f) 0.02f * (1f - p) else 0f
-                            val base = (groupWord.pos * baseScalePerSegment) + boost
-                            crescendoDeltaX = base
-                            crescendoDeltaY = base
-                        }
-                    }
-
-                    val nudgeStrength = 0.038f
-                    val nudgeScale = if (wordItem != null && !isWordSung && sungFactor > 0f) {
-                        nudgeStrength * kotlin.math.sin(charLp * kotlin.math.PI.toFloat()) * kotlin.math.exp(-3f * charLp)
-                    } else 0f
                     
                     // === Animasi per kata persis ytm-rs/Better Lyrics (default) ===
                     val emPx = with(density) { lyricStyle.fontSize.toPx() }
@@ -3306,7 +3201,7 @@ fun FloraWordLevelLyrics(
                             val durMs = (wordItem.endTimeMs - wordItem.startTimeMs).toFloat()
                             val glowWindow = maxOf(1.2f * durMs, 1200f)
                             val eMs = (smoothPosition - wordItem.startTimeMs).toFloat()
-                            if (eMs >= 0f && eMs < glowWindow && charLp > 0.001f) {
+                            if (eMs >= 0f && eMs < glowWindow && charLp > 0.001f && charLp < 1f) {
                                 val glowRadius = with(density) { 12.8.dp.toPx() } *
                                     (1f - EaseCss.transform(eMs / glowWindow))
                                 if (glowRadius > 0.5f) {
@@ -3331,6 +3226,16 @@ fun FloraWordLevelLyrics(
                         if (wordItem != null) {
                             val n = wordLenMap[i].coerceAtLeast(1).toFloat()
                             val idxF = charInWordMap[i].toFloat()
+                            // Jalan pintas yang hasilnya sama persis: huruf yang
+                            // sudah dilewati ramp seluruhnya alpha 1 (gambar sekali,
+                            // bukan 16 strip), huruf yang belum dicapai ramp
+                            // seluruhnya alpha 0 (tidak digambar). Hanya huruf yang
+                            // sedang dilewati tepi ramp yang perlu 16 strip.
+                            // Sebelumnya semua huruf di baris aktif digambar
+                            // 1 + 16 kali tiap frame.
+                            if ((idxF + 1f) / n <= rampStart) {
+                                drawText(textLayoutResult = letterLayouts[i], color = expressiveAccent.copy(alpha = 1f))
+                            } else if (idxF / n < rampEnd) {
                             val strips = 16
                             for (j in 0 until strips) {
                                 val x0 = charBounds.width * j / strips
@@ -3346,6 +3251,7 @@ fun FloraWordLevelLyrics(
                                         drawText(textLayoutResult = letterLayouts[i], color = expressiveAccent.copy(alpha = a))
                                     }
                                 }
+                            }
                             }
                         }
                     }
