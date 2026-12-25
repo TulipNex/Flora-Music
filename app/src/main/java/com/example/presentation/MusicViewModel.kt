@@ -998,6 +998,53 @@ class MusicViewModel(
         }
     }
 
+    /**
+     * Reset lirik tertanam: hapus tanda manual, kosongkan lirik di tag fisik
+     * dan DB, hapus cache, supaya getLyrics kembali merujuk provider.
+     */
+    fun resetEmbeddedLyrics(songId: Long) {
+        val app = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            libraryLock.withLock {
+                val currentSong = repository.getSongById(songId) ?: return@withLock
+                var fileUpdated = false
+                try {
+                    val f = File(currentSong.path)
+                    if (f.exists()) {
+                        val audioFile = AudioFileIO.read(f)
+                        val tag = audioFile.tagOrCreateAndSetDefault
+                        tag.deleteField(FieldKey.LYRICS)
+                        audioFile.commit()
+                        fileUpdated = true
+                        MediaScannerConnection.scanFile(app, arrayOf(currentSong.path), null, null)
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    withContext(Dispatchers.Main) {
+                        android.widget.Toast.makeText(app, "Gagal menghapus lirik file fisik: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                    return@withLock
+                }
+                val updated = currentSong.copy(
+                    lyricsEmbedded = null,
+                    lyricsSynced = null,
+                    dateModified = if (fileUpdated) File(currentSong.path).lastModified() / 1000 else currentSong.dateModified
+                )
+                repository.updateSong(updated)
+                ManualLyricsStore.clear(app, songId)
+                try {
+                    MusicDatabase.getDatabase(app).lyricsDao().deleteLyrics(songId)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+                playerController.refreshSongs(listOf(updated))
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(app, "Lirik tertanam direset, kembali ke provider", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     fun saveCustomTabIcon(tabName: String, iconName: String) {
         val current = _customTabIcons.value.toMutableMap()
         current[tabName] = iconName

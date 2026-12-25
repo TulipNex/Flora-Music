@@ -8,13 +8,21 @@ import com.example.database.LyricsEntity
 import com.example.domain.model.LyricsData
 import com.example.domain.model.Song
 import com.example.domain.provider.BetterLyricsProvider
+import com.example.domain.provider.LrclibProvider
+import com.example.domain.provider.LyricsCandidate
 import com.example.domain.provider.LyricsProvider
+import com.example.domain.provider.LyricsSyncLevel
+import com.example.domain.provider.UnisonProvider
+import com.example.domain.provider.lyricsSyncLevel
+import com.example.domain.provider.selectBestLyrics
 import com.example.lyrics.LyricState
 import com.example.lyrics.LyricsParser
 import com.example.utils.ManualLyricsStore
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 
 class LyricsRepository(
@@ -22,49 +30,75 @@ class LyricsRepository(
     private val lyricsDao: LyricsDao
 ) {
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
-    
-    // We can add multiple providers here in the future
+
+    // Urutan provider seperti ytm-rs; seri tingkat sinkronisasi dipecah urutan ini.
     private val providers: List<LyricsProvider> = listOf(
-        BetterLyricsProvider()
+        BetterLyricsProvider(),
+        UnisonProvider(),
+        LrclibProvider()
     )
 
     suspend fun getLyrics(song: Song): LyricsData? = withContext(Dispatchers.IO) {
         try {
-            // Lyrics edited inside the app always win over cached/online versions.
+            // Edit manual via editor adalah sumber mutlak: tanpa provider/cache.
             if (ManualLyricsStore.isManual(context, song.id)) {
                 return@withContext lyricsFromSong(song)
             }
 
-            // STEP 1 & 2: Check local database cache first
-            val cachedEntity = try { lyricsDao.getLyricsByTrackId(song.id) } catch (e: Exception) { null }
-            if (cachedEntity != null) {
-                return@withContext cachedEntity.toDomainModel(moshi)
+            val cached = try {
+                lyricsDao.getLyricsByTrackId(song.id)?.toDomainModel(moshi)
+                    ?.takeIf { it.lyrics.isNotEmpty() }
+            } catch (e: Exception) {
+                null
+            }
+            // Cache per kata sudah yang terbaik; tidak perlu jaringan.
+            if (cached != null && lyricsSyncLevel(cached) == LyricsSyncLevel.WORD) {
+                return@withContext cached
             }
 
-            // STEP 3: If not in cache, check internet connection
-            if (isInternetAvailable(context)) {
-                // STEP 4: Online - Fetch from providers
-                for (provider in providers) {
-                    try {
-                        val fetchedData = provider.fetchLyrics(song)
-                        if (fetchedData != null) {
-                            // Save to local database
-                            try {
-                                val entity = LyricsEntity.fromDomainModel(moshi, song.id, song, fetchedData)
-                                lyricsDao.insertLyrics(entity)
-                            } catch (e: Exception) {
-                                // Ignore caching failure
-                            }
-                            return@withContext fetchedData
+            val embedded = lyricsFromSong(song)
+            // Embedded non-manual adalah kandidat fallback dengan prioritas di
+            // bawah semua provider: provider dicari dulu, tetapi embedded
+            // per kata tetap menang atas provider per baris/polos karena
+            // tingkat sinkronisasinya lebih tinggi.
+            val fallback = listOfNotNull(
+                cached?.let { LyricsCandidate(providers.size, it) },
+                embedded?.let { LyricsCandidate(providers.size + 1, it) }
+            )
+
+            if (!isInternetAvailable(context)) {
+                return@withContext selectBestLyrics(fallback)?.data
+            }
+
+            // Tanya semua provider paralel, lalu pilih per kata > per baris >
+            // polos. Cache yang lebih rendah dicoba di-upgrade di sini; bila
+            // provider gagal/kalah tingkat, cache/embedded tetap dipakai.
+            val fetched = coroutineScope {
+                providers.mapIndexed { index, provider ->
+                    async {
+                        try {
+                            provider.fetchLyrics(song)?.let { LyricsCandidate(index, it) }
+                        } catch (e: Exception) {
+                            null
                         }
-                    } catch (e: Exception) {
-                        // Provider failed, try next
                     }
+                }.mapNotNull { it.await() }
+            }
+
+            val best = selectBestLyrics(fetched + fallback) ?: return@withContext null
+            // Simpan hanya hasil provider yang mengalahkan cache lama.
+            if (best.priority < providers.size &&
+                (cached == null || lyricsSyncLevel(best.data).rank > lyricsSyncLevel(cached).rank)
+            ) {
+                try {
+                    lyricsDao.insertLyrics(
+                        LyricsEntity.fromDomainModel(moshi, song.id, song, best.data)
+                    )
+                } catch (e: Exception) {
+                    // Ignore caching failure
                 }
             }
-
-            // STEP 4 & 5: If offline or provider failed/returned null, fallback to embedded lyrics
-            return@withContext lyricsFromSong(song)
+            return@withContext best.data
         } catch (e: Exception) {
             android.util.Log.e("LyricsRepository", "Error getting lyrics for ${song.title}", e)
         }

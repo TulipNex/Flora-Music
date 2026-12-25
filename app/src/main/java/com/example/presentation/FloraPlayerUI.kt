@@ -62,7 +62,8 @@ import com.example.lyrics.LyricLine
 import com.example.lyrics.LyricState
 import com.example.lyrics.LyricsParser
 import com.example.lyrics.insertInstrumentalLines
-import com.example.lyrics.lineSyncedWords
+import com.example.lyrics.lineSyncedWord
+import com.example.domain.provider.lyricsDataToLrc
 import com.example.ui.theme.*
 import com.example.utils.MusicScanner
 import android.content.res.Configuration
@@ -1355,11 +1356,11 @@ fun FullScreenLyricItem(
         }
     }
 
-    // Baris tanpa timing kata (LRC per baris) memakai kata sintetis
-    // ytm-rs: menyala bergantian tiap 50 ms, bukan serentak.
+    // Baris tanpa timing kata (LRC per baris) memakai satu kata sintetis
+    // selebar baris: brush gradien menyapu per baris, bukan per kata.
     val effectiveWords = remember(line, displayText) {
         if (line.words.isNotEmpty()) line.words
-        else lineSyncedWords(displayText, line.timestampMs)
+        else listOfNotNull(lineSyncedWord(displayText, line.timestampMs))
     }
 
     Box(
@@ -1414,7 +1415,8 @@ fun FullScreenLyricItem(
                 expressiveAccent = activeColor,
                 isBackground = line.isBackground,
                 focusedAlpha = 0.3f,
-                alignment = textAlign
+                alignment = textAlign,
+                brushPerLine = line.words.isEmpty()
             )
         } else {
             Text(
@@ -2257,8 +2259,15 @@ fun SongMetadataEditScreen(
     var comment by remember { mutableStateOf(song.comment) }
     var customCoverUri by remember { mutableStateOf<Uri?>(song.customCoverUri?.let { Uri.parse(it) }) }
     var showLyricsEditor by remember { mutableStateOf(false) }
-
+    var editorInitialLyrics by remember { mutableStateOf("") }
+    var loadingEditorLyrics by remember { mutableStateOf(false) }
+    var showResetLyricsConfirm by remember { mutableStateOf(false) }
+    val metadataScope = rememberCoroutineScope()
+    val originalEmbeddedLyrics = song.lyricsSynced ?: song.lyricsEmbedded ?: ""
     val context = LocalContext.current
+    var isManualLyrics by remember {
+        mutableStateOf(com.example.utils.ManualLyricsStore.isManual(context, song.id))
+    }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         uri?.let {
             try {
@@ -2586,7 +2595,34 @@ fun SongMetadataEditScreen(
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { showLyricsEditor = true },
+                                .clickable {
+                                    if (!loadingEditorLyrics) {
+                                        // Belum edit manual: isi awal editor dari
+                                        // hasil provider. Sudah manual (atau sudah
+                                        // diubah di layar ini): pakai teks saat ini.
+                                        if (isManualLyrics || lyrics.text != originalEmbeddedLyrics) {
+                                            editorInitialLyrics = lyrics.text
+                                            showLyricsEditor = true
+                                        } else {
+                                            loadingEditorLyrics = true
+                                            metadataScope.launch {
+                                                val repo = com.example.data.repository.LyricsRepository(
+                                                    contextLocal,
+                                                    com.example.database.MusicDatabase.getDatabase(contextLocal).lyricsDao()
+                                                )
+                                                val fromProvider = try {
+                                                    repo.getLyrics(song)?.let { lyricsDataToLrc(it) }
+                                                } catch (e: Exception) {
+                                                    null
+                                                }
+                                                editorInitialLyrics =
+                                                    fromProvider?.takeIf { it.isNotBlank() } ?: lyrics.text
+                                                loadingEditorLyrics = false
+                                                showLyricsEditor = true
+                                            }
+                                        }
+                                    }
+                                },
                             shape = RoundedCornerShape(12.dp),
                             colors = CardDefaults.cardColors(containerColor = CardSlate)
                         ) {
@@ -2618,7 +2654,8 @@ fun SongMetadataEditScreen(
                                         color = Color.White
                                     )
                                     Text(
-                                        text = if (lyrics.text.isBlank()) "Belum ada lirik tertanam (Ketuk untuk menambah)"
+                                        text = if (loadingEditorLyrics) "Mengambil lirik dari provider..."
+                                               else if (lyrics.text.isBlank()) "Belum ada lirik tertanam (Ketuk untuk menambah)"
                                                else "${lyrics.text.lines().count { it.isNotBlank() }} baris lirik (Ketuk untuk mengedit)",
                                         fontSize = 11.sp,
                                         color = TextSecondary
@@ -2634,6 +2671,15 @@ fun SongMetadataEditScreen(
                         }
                     }
 
+                    if (lyrics.text.isNotBlank() || isManualLyrics) {
+                        TextButton(
+                            onClick = { showResetLyricsConfirm = true },
+                            modifier = Modifier.padding(top = 4.dp)
+                        ) {
+                            Text("Reset lirik tertanam", color = Color.Red, fontSize = 13.sp)
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(12.dp))
                     Text("Metadata Sistem (Readonly)", fontSize = 12.sp, color = EmeraldGreen, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 4.dp))
                     MetaRow("Lokasi File", song.path)
@@ -2641,9 +2687,34 @@ fun SongMetadataEditScreen(
                 }
         }
 
+        if (showResetLyricsConfirm) {
+            AlertDialog(
+                onDismissRequest = { showResetLyricsConfirm = false },
+                title = { Text("Reset lirik tertanam?") },
+                text = {
+                    Text("Lirik tertanam dan hasil edit manual lagu ini dihapus dari file. Sesudahnya lirik kembali diambil dari provider.")
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showResetLyricsConfirm = false
+                        lyrics = androidx.compose.ui.text.input.TextFieldValue("")
+                        isManualLyrics = false
+                        viewModel.resetEmbeddedLyrics(song.id)
+                    }) {
+                        Text("Reset", color = Color.Red)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showResetLyricsConfirm = false }) {
+                        Text("Batal")
+                    }
+                }
+            )
+        }
+
         if (showLyricsEditor) {
             FloraLyricsEditorDialog(
-                initialLyrics = lyrics.text,
+                initialLyrics = editorInitialLyrics,
                 viewModel = viewModel,
                 onSave = { updatedLyrics ->
                     lyrics = androidx.compose.ui.text.input.TextFieldValue(updatedLyrics)
@@ -2832,7 +2903,10 @@ fun FloraWordLevelLyrics(
     expressiveAccent: Color,
     isBackground: Boolean,
     focusedAlpha: Float,
-    alignment: TextAlign
+    alignment: TextAlign,
+    // Lirik per baris: satu brush untuk seluruh baris; jangan pecah di tanda
+    // hubung menjadi brush per segmen.
+    brushPerLine: Boolean = false
 ) {
     val density = LocalDensity.current
     val textMeasurer = rememberTextMeasurer()
@@ -2886,9 +2960,9 @@ fun FloraWordLevelLyrics(
         }
     }
 
-    val (effectiveWords, effectiveToOriginalIdx) = remember(words, isBackground) {
+    val (effectiveWords, effectiveToOriginalIdx) = remember(words, isBackground, brushPerLine) {
         words.flatMapIndexed { originalIdx, word ->
-            val shouldSplit = word.text.contains('-') && word.text.length > 1 &&
+            val shouldSplit = !brushPerLine && word.text.contains('-') && word.text.length > 1 &&
                 (!true || words.size == 1)
             if (shouldSplit) {
                 val segments = mutableListOf<String>()

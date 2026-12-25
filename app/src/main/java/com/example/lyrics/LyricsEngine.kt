@@ -41,16 +41,20 @@ const val LINE_SYNC_WORD_DELAY_MS = 50L
 const val LINE_SYNC_WORD_FADE_MS = 330L
 
 /**
- * Kata-kata sintetis untuk baris tanpa timing kata (LRC per baris), mengikuti
- * ytm-rs `line_synced_parts`: tiap kata menyala [LINE_SYNC_WORD_DELAY_MS]
- * sesudah kata sebelumnya, mulai di timestamp baris. Hanya untuk tampilan;
- * lirik tersimpan tidak diubah.
+ * Satu "kata" sintetis selebar baris untuk baris tanpa timing kata (LRC per
+ * baris): brush gradien menyapu sekali melintasi seluruh baris, bukan
+ * mengulang per kata. Total durasinya sama seperti sebelumnya (kata terakhir
+ * menyala [LINE_SYNC_WORD_DELAY_MS] per kata lalu fade
+ * [LINE_SYNC_WORD_FADE_MS]), hanya sapuannya yang kini per baris. Hanya untuk
+ * tampilan; lirik tersimpan tidak diubah. Null bila teks kosong.
  */
-fun lineSyncedWords(text: String, startMs: Long): List<LyricWord> =
-    Regex("\\S+").findAll(text).mapIndexed { index, match ->
-        val start = startMs + index * LINE_SYNC_WORD_DELAY_MS
-        LyricWord(text = match.value, startTimeMs = start, endTimeMs = start + LINE_SYNC_WORD_FADE_MS)
-    }.toList()
+fun lineSyncedWord(text: String, startMs: Long): LyricWord? {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return null
+    val wordCount = Regex("\\S+").findAll(trimmed).count().coerceAtLeast(1)
+    val durationMs = (wordCount - 1) * LINE_SYNC_WORD_DELAY_MS + LINE_SYNC_WORD_FADE_MS
+    return LyricWord(text = trimmed, startTimeMs = startMs, endTimeMs = startMs + durationMs)
+}
 
 /**
  * Sisipkan baris instrumental pada jeda > [INSTRUMENTAL_GAP_MS] sebelum baris

@@ -1,25 +1,26 @@
 package com.example
 
-import com.example.lyrics.lineSyncedWords
+import com.example.lyrics.lineSyncedWord
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class LineSyncedWordsTest {
 
     @Test
-    fun wordsLightUpFiftyMillisApart() {
-        val words = lineSyncedWords("halo dunia lagi", startMs = 10_000)
-        assertEquals(listOf("halo", "dunia", "lagi"), words.map { it.text })
-        assertEquals(listOf(10_000L, 10_050L, 10_100L), words.map { it.startTimeMs })
-        assertTrue(words.all { it.endTimeMs - it.startTimeMs == 330L })
+    fun wholeLineIsOneBrushUnit() {
+        val word = lineSyncedWord("halo dunia lagi", startMs = 10_000)!!
+        assertEquals("halo dunia lagi", word.text)
+        assertEquals(10_000L, word.startTimeMs)
+        // Total sama seperti per kata dulu: 2 x 50 ms jeda + 330 ms fade.
+        assertEquals(10_430L, word.endTimeMs)
     }
 
     @Test
     fun extraWhitespaceAndBlankText() {
-        val words = lineSyncedWords("  satu   dua  ", startMs = 0)
-        assertEquals(listOf("satu", "dua"), words.map { it.text })
-        assertEquals(listOf(0L, 50L), words.map { it.startTimeMs })
-        assertTrue(lineSyncedWords("   ", startMs = 0).isEmpty())
+        val word = lineSyncedWord("  satu   dua  ", startMs = 0)!!
+        assertEquals("satu   dua", word.text)
+        assertEquals(380L, word.endTimeMs)
+        assertNull(lineSyncedWord("   ", startMs = 0))
     }
 }
